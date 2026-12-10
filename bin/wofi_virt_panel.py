@@ -17,8 +17,9 @@ import sys
 import threading
 
 import PySide6
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, QUrl, Signal, qVersion
-from PySide6.QtGui import QDesktopServices, QFont, QIcon
+from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal, qVersion
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPixmap,
+                           QPolygonF)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialogButtonBox,
                                QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -31,7 +32,64 @@ STATE = {"running": "corriendo", "paused": "pausada", "off": "apagada"}
 SMALL_SCREEN = (1920, 1080)
 CHROME = 130  # barra de herramientas + pestañas, antes de mostrarse (después se mide)
 REFRESH_MS = 5000
-DHCP = "(dhcp)"  # sufijo de la IP automática en el campo IP
+DHCP = "(dhcp)"
+
+# Botones de energía al lado de «Abrir»: solo ícono, con tooltip y color (estado → botones)
+START = "#1e8449"  # verde: iniciar / reanudar
+_OFF = ("Apagar (ACPI)", "power", "shutdown", "#c0392b")
+_REBOOT = ("Reiniciar", "reboot", "reboot", "#d35400")
+_KILL = ("Forzar apagado (como desenchufarla)", "kill", "destroy", "#7b241c")
+POWER_BUTTONS = {
+    "running": (_OFF, _REBOOT, ("Pausar", "pause", "suspend", "#b7950b"), _KILL),
+    "paused": (("Reanudar", "play", "resume", START), _KILL),
+}
+
+
+def glyph(kind, size=24):
+    """Ícono blanco dibujado a mano (los del tema son de color y no se leen sobre el fondo)."""
+    pm = QPixmap(size * 2, size * 2)  # al doble, para que se vea nítido en pantallas con escala
+    pm.setDevicePixelRatio(2)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    s = size
+    pen = QPen(Qt.white, s * 0.11, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+    p.setPen(pen)
+    box = QRectF(s * 0.2, s * 0.2, s * 0.6, s * 0.6)
+    if kind == "power":  # ⏻: círculo abierto arriba, con la raya
+        p.drawArc(box, 60 * 16, -300 * 16)
+        p.drawLine(QPointF(s / 2, s * 0.12), QPointF(s / 2, s * 0.48))
+    elif kind == "reboot":  # flecha circular
+        p.drawArc(box, 90 * 16, -300 * 16)
+        p.setPen(Qt.NoPen)
+        p.setBrush(Qt.white)
+        p.drawPolygon(QPolygonF([QPointF(s * 0.5, s * 0.06), QPointF(s * 0.5, s * 0.34),
+                                 QPointF(s * 0.7, s * 0.2)]))
+    elif kind == "pause":
+        p.setPen(Qt.NoPen)
+        p.setBrush(Qt.white)
+        p.drawRoundedRect(QRectF(s * 0.26, s * 0.2, s * 0.17, s * 0.6), 1.5, 1.5)
+        p.drawRoundedRect(QRectF(s * 0.57, s * 0.2, s * 0.17, s * 0.6), 1.5, 1.5)
+    elif kind == "play":
+        p.setPen(Qt.NoPen)
+        p.setBrush(Qt.white)
+        p.drawPolygon(QPolygonF([QPointF(s * 0.3, s * 0.18), QPointF(s * 0.3, s * 0.82),
+                                 QPointF(s * 0.82, s * 0.5)]))
+    elif kind == "kill":  # stop: corta en seco
+        p.setPen(Qt.NoPen)
+        p.setBrush(Qt.white)
+        p.drawRoundedRect(QRectF(s * 0.24, s * 0.24, s * 0.52, s * 0.52), 2, 2)
+    p.end()
+    return QIcon(pm)
+
+
+def power_style(color):
+    """Botón cuadrado relleno con el color de la acción (más claro al pasar el mouse)."""
+    c = QColor(color)
+    return (f"QPushButton {{ background: {c.name()}; border: 1px solid {c.darker(140).name()};"
+            f" border-radius: 6px; }}"
+            f" QPushButton:hover {{ background: {c.lighter(125).name()}; }}"
+            f" QPushButton:pressed {{ background: {c.darker(120).name()}; }}")  # sufijo de la IP automática en el campo IP
 
 
 class Bridge(QObject):
@@ -203,6 +261,7 @@ class Panel(QMainWindow):
                                              vm["ip"]) if p))
         self.info, self.info_base = info, info.text()  # show_key le suma «✓ entra sin…»
         info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        info.setWordWrap(True)  # si es largo baja de renglón, no empuja los botones fuera de vista
         info.setEnabled(False)  # gris, como los subtítulos de Plasma
         texts.addWidget(info)
         top.addLayout(texts, 1)
@@ -216,8 +275,26 @@ class Panel(QMainWindow):
         describe(o)
         opener.setDefault(True)
         opener.setMinimumHeight(40)
+        if st != "running":  # «Iniciar y abrir»: verde, como los de energía
+            opener.setIcon(glyph("play", 16))
+            opener.setStyleSheet(power_style(START) + " QPushButton { color: white; padding: 0 14px; }")
         opener.clicked.connect(lambda: self.do("open", vm))
         top.addWidget(opener, 0, Qt.AlignVCenter)
+        for tip, kind, action, color in POWER_BUTTONS.get(st, ()):
+            btn = QPushButton(glyph(kind), "")
+            btn.setToolTip(tip)
+            btn.setAccessibleName(tip)
+            btn.setFixedSize(40, 40)
+            btn.setIconSize(QSize(24, 24))
+            btn.setStyleSheet(power_style(color))
+            if action == "destroy":
+                btn.clicked.connect(lambda: self.confirm(
+                    f"¿Forzar el apagado de {vm['name']}?",
+                    "Es como desenchufarla: se pierde lo que no esté guardado.",
+                    "Forzar apagado", lambda: self.do("destroy", vm)))
+            else:
+                btn.clicked.connect(lambda _=False, a=action: self.do(a, vm))
+            top.addWidget(btn, 0, Qt.AlignVCenter)
         lay.addLayout(top)
 
         # Acciones según el estado
@@ -231,26 +308,13 @@ class Panel(QMainWindow):
         if use_ssh:
             acts += [("SSH", ("utilities-terminal", "konsole"), "ssh")]
         if st == "running":
-            acts += [("Copiar IP", ("edit-copy",), "copy-ip"),
-                     ("Apagar", ("system-shutdown",), "shutdown"),
-                     ("Reiniciar", ("system-reboot",), "reboot"),
-                     ("Pausar", ("media-playback-pause",), "suspend")]
-        if st == "paused":
-            acts += [("Reanudar", ("media-playback-start",), "resume")]
-        if st != "off":
-            acts += [("Forzar apagado", ("process-stop", "dialog-cancel"), "destroy")]
+            acts += [("Copiar IP", ("edit-copy",), "copy-ip")]
         acts += [("Detalles en virt-manager", ("document-properties", "configure"), "details")]
         box = QGroupBox("Acciones")
         grid = QGridLayout(box)
         for i, (label, icons, action) in enumerate(acts):
             btn = QPushButton(icon(*icons), label)
-            if action == "destroy":
-                btn.clicked.connect(lambda: self.confirm(
-                    f"¿Forzar el apagado de {vm['name']}?",
-                    "Es como desenchufarla: se pierde lo que no esté guardado.",
-                    "Forzar apagado", lambda: self.do("destroy", vm)))
-            else:
-                btn.clicked.connect(lambda _=False, a=action: self.do(a, vm))
+            btn.clicked.connect(lambda _=False, a=action: self.do(a, vm))
             grid.addWidget(btn, i // 3, i % 3)
         lay.addWidget(box)
 

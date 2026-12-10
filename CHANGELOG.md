@@ -2,6 +2,11 @@
 
 Las versiones se llaman `wv-AAAAMM-vN.N.N` (año, mes y versión).
 
+## wv-202612-v2.4.0
+
+- **Botones de energía al lado de «Abrir»:** apagar (ACPI), reiniciar, pausar / reanudar y forzar el apagado pasan a botones cuadrados de color, solo con ícono y tooltip (rojo, naranja, amarillo / verde, bordó), a la derecha de «Abrir»; forzar sigue pidiendo confirmación. Salen del grupo Acciones, que queda con abrir en virt-manager, SSH, copiar la IP y detalles. «Iniciar y abrir» (la VM apagada o pausada) también va en verde.
+- **El encabezado ya no corta el panel:** un subtítulo largo (por ejemplo, «✗ pide contraseña: enviá la clave (Extras)») baja de renglón en vez de ensanchar el detalle, que con 1200 px de ancho mostraba scroll horizontal y cortaba los botones de la derecha.
+
 ## wv-202612-v2.3.0
 
 - **El SSH nunca entra a la PC anfitriona:** el agente de la VM informa también su loopback (`lo 127.0.0.1`), y si el lease y el ARP venían vacíos, el SSH iba a `127.0.0.1`, o sea a esta PC (y con tu clave entraba directo). Ahora se descartan localhost (127.x), las link-local y cualquier IP de esta PC, se toma la primera IP de verdad de la VM, y no se conecta si la IP fija o el host del usuario SSH (`root@localhost`, el nombre de la PC…) apuntan a esta PC.

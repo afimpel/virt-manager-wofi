@@ -761,6 +761,20 @@ def select(name):
         win.list.setCurrentRow(i)
         if win.current['name'] == name:
             return
+from PySide6.QtWidgets import QPushButton as _PB
+def power_tips():  # botones de energía: solo ícono, con tooltip
+    return [b.toolTip() for b in win.scroll.widget().findChildren(_PB) if not b.text() and b.toolTip()]
+def action_texts():
+    box = [b for b in win.scroll.widget().findChildren(_GB) if b.title() == 'Acciones'][0]
+    return [b.text() for b in box.findChildren(_PB)]
+select('win7ee')
+assert power_tips() == ['Apagar (ACPI)', 'Reiniciar', 'Pausar', 'Forzar apagado (como desenchufarla)'], power_tips()
+assert not {'Apagar', 'Reiniciar', 'Pausar', 'Forzar apagado'} & set(action_texts()), action_texts()
+select('debian13')
+assert power_tips() == [], 'apagada: sin botones de energía'
+win.current['state'] = 'paused'; win.show_vm(win.current)
+assert power_tips() == ['Reanudar', 'Forzar apagado (como desenchufarla)'], power_tips()
+win.current['state'] = 'off'
 select('win7ee')  # corre, sin IP fija: la que tiene, con (dhcp)
 assert ip_field().text() == '192.168.122.20 (dhcp)', ip_field().text()
 f = ip_field(); f.setText('192.168.122.77'); win.save_ip(win.current, f)
@@ -811,6 +825,11 @@ about = win.tabs.widget(2)
 from PySide6.QtWidgets import QLabel
 assert any(l.text() == 'Versión ' + open(os.path.join(os.path.dirname(sys.argv[1]), '..', 'VERSION')).read().strip()
            for l in about.findChildren(QLabel)), 'sin versión'
+win.tabs.setCurrentIndex(0); select('debian13')
+win.current['state'] = 'running'; win.show_vm(win.current); win.show_key(False)  # botones + encabezado largo
+win.scroll.widget().layout().activate()
+w = win.scroll.widget().minimumSizeHint().width()
+assert w <= 700, f'el detalle pide {w} px: con fuentes más grandes aparece el scroll horizontal y se corta'
 """
         r = subprocess.run([sys.executable, "-c", code, str(REPO / "bin/wofi-virt.py")],
                            env={**self.env, "QT_QPA_PLATFORM": "offscreen"},
