@@ -18,10 +18,11 @@ Tus máquinas virtuales de [libvirt](https://libvirt.org) a un atajo de teclado 
 ## Qué hace
 
 - **Un clic y a usarla:** si la VM está apagada la inicia, si está pausada la reanuda, y abre su consola. Si ya está corriendo, solo la consola.
+- **Nunca sin ventana, nunca suelta:** cada vez que el lanzador inicia o reanuda una VM, su consola queda abierta, siempre maximizada: al frente si la elegiste en el menú, minimizada si la iniciaste para entrar por SSH o con «Iniciar con la consola minimizada» (y al restaurarla aparece maximizada). En KDE Plasma lo hacen una regla de ventana de KWin, que instala `install.sh`, y un script de KWin; en otros escritorios la ventana se abre como venga.
 - **Se reconoce de un vistazo:** pingüino para Linux, ventana para Windows, manzana para macOS y un monitor para el resto (BSD, etc.). Lo saca del id de libosinfo que guarda virt-manager y, si no hay, del nombre de la VM.
 - **Estado a la vista:** `●` corriendo (con su IP), `‖` pausada, nada si está apagada. Las que corren van primero.
 - **Panel de control** (`⚙  Panel de control` o `wofi-virt --panel`), con las opciones que tienen sentido según el estado:
-  - **SSH** en una pestaña de [kitty](https://sw.kovidgoyal.net/kitty/). Si la VM está apagada, la inicia, espera a que tenga IP y a que atienda el puerto, y recién ahí conecta.
+  - **SSH** en una pestaña de [kitty](https://sw.kovidgoyal.net/kitty/). Si la VM está apagada, la inicia (con la consola minimizada), espera a que tenga IP y a que atienda el puerto, y recién ahí conecta.
   - Copiar la IP, apagar (ACPI), reiniciar, pausar / reanudar y forzar el apagado (con confirmación).
   - Snapshots: crear, volver a uno y borrar (con confirmación).
   - Inicio automático con el equipo: activar o desactivar.
@@ -47,7 +48,7 @@ cd virt-manager-wofi
 ./install.sh
 ```
 
-No usa root. Instala el comando `~/.local/bin/wofi-virt` (enlace a esta carpeta: no la muevas sin volver a correr `./install.sh`; para actualizar, `git pull && ./install.sh`), el acceso del menú **Máquinas virtuales (wofi)**, los íconos y el atajo **Meta+Shift+V**, que queda activo al toque, sin cerrar la sesión. Para otro atajo: `WOFI_VIRT_SHORTCUT=Meta+Alt+V ./install.sh`.
+No usa root. Instala el comando `~/.local/bin/wofi-virt` (enlace a esta carpeta: no la muevas sin volver a correr `./install.sh`; para actualizar, `git pull && ./install.sh`), el acceso del menú **Máquinas virtuales (wofi)**, los íconos, el atajo **Meta+Shift+V**, que queda activo al toque, sin cerrar la sesión, y una regla de ventana de KWin que mantiene maximizadas las ventanas de las VMs (solo esas; tus otras reglas no se tocan). Para otro atajo: `WOFI_VIRT_SHORTCUT=Meta+Alt+V ./install.sh`.
 
 - **Sway:** `bindsym $mod+Shift+v exec ~/.local/bin/wofi-virt`
 - **Hyprland:** `bind = SUPER SHIFT, V, exec, ~/.local/bin/wofi-virt`
@@ -107,7 +108,7 @@ Las pruebas usan un `HOME` temporal y comandos falsos (`virsh`, `wofi`, `kitty`,
 ./install.sh --uninstall
 ```
 
-Saca el comando, el acceso, los íconos y el atajo. Deja `~/.config/wofi-virt`.
+Saca el comando, el acceso, los íconos, el atajo y la regla de KWin. Deja `~/.config/wofi-virt`.
 
 ## Licencia
 

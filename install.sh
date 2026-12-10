@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Instala wofi-virt para tu usuario, sin root. Se puede correr las veces que haga falta.
-#   ./install.sh               lanzador, acceso del menú y atajo Meta+Shift+V (KDE Plasma)
+#   ./install.sh               lanzador, acceso del menú, atajo Meta+Shift+V y regla de
+#                              ventana para las VMs (KDE Plasma)
 #   ./install.sh --uninstall   saca todo; deja ~/.config/wofi-virt
 set -euo pipefail
 
@@ -63,14 +64,78 @@ shortcut_unset() {
   "${ACCEL[@]}" org.kde.KGlobalAccel.unregister wofi-virt.desktop _launch >/dev/null 2>&1 || true
 }
 
+# Regla de ventana de KWin para las VMs (consola y detalles de virt-manager, título
+# "<vm> en QEMU/KVM"): siempre maximizadas, nunca sueltas. Las demás
+# ventanas de virt-manager y las otras reglas de kwinrulesrc quedan como están.
+RULE=wofi-virt-vm-windows
+RULES_FILE=kwinrulesrc
+
+rules_list() { kreadconfig6 --file "$RULES_FILE" --group General --key rules; }
+
+rules_save() {    # $1: lista separada por comas
+  local n=0
+  [ -z "$1" ] || n=$(tr ',' '\n' <<<"$1" | grep -c .)
+  kwriteconfig6 --file "$RULES_FILE" --group General --key rules "$1"
+  kwriteconfig6 --file "$RULES_FILE" --group General --key count "$n"
+}
+
+rule_delete() {   # kwriteconfig no borra grupos enteros: se saca a mano
+  local f=${XDG_CONFIG_HOME:-$HOME/.config}/$RULES_FILE
+  [ -f "$f" ] && sed -i "/^\[$RULE\]\$/,/^\[/{/^\[$RULE\]\$/d;/^\[/!d}" "$f"
+  return 0
+}
+
+kwin_reload() {
+  gdbus call --session --dest org.kde.KWin --object-path /KWin --method org.kde.KWin.reconfigure >/dev/null 2>&1 || true
+}
+
+rule_set() {
+  if ! command -v kwriteconfig6 >/dev/null; then
+    echo "No hay KDE Plasma 6: las ventanas de las VMs no se fuerzan a maximizadas."
+    return
+  fi
+  local k v
+  rule_delete  # sin claves viejas de otra versión
+  while IFS='=' read -r k v; do
+    kwriteconfig6 --file "$RULES_FILE" --group "$RULE" --key "$k" "$v"
+  done <<'EOF'
+Description=wofi-virt: ventanas de VMs siempre maximizadas
+wmclass=virt-manager
+wmclassmatch=1
+wmclasscomplete=false
+title=^.+ (en|on) QEMU
+titlematch=3
+types=1
+maximizehoriz=true
+maximizehorizrule=2
+maximizevert=true
+maximizevertrule=2
+EOF
+  local list
+  list=$(rules_list)
+  grep -qx "$RULE" <<<"${list//,/$'\n'}" || rules_save "${list:+$list,}$RULE"
+  kwin_reload
+  echo "Regla de KWin: ventanas de VMs siempre maximizadas"
+}
+
+rule_unset() {
+  command -v kwriteconfig6 >/dev/null || return 0
+  local list
+  list=$(rules_list | tr ',' '\n' | grep -vx "$RULE" | paste -sd, -)
+  rules_save "$list"
+  rule_delete
+  kwin_reload
+}
+
 case "${1:-}" in
   "") ;;
   --uninstall)
     shortcut_unset
+    rule_unset
     rm -f "$BIN" "$APPS/wofi-virt.desktop" "$ICONS"/*/apps/wofi-virt.{svg,png}
     echo "Desinstalado."
     exit ;;
-  *) sed -n '2,4s/^# \{0,1\}//p' "$0"; exit 1 ;;
+  *) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac
 
 need python3 wofi virsh virt-manager kitty zsh ssh notify-send gdbus
@@ -87,6 +152,7 @@ sed "s#@BIN@#$BIN#" "$REPO/desktop/wofi-virt.desktop.in" > "$APPS/wofi-virt.desk
 gdbus emit --session --object-path /KIconLoader --signal org.kde.KIconLoader.iconChanged 0 >/dev/null 2>&1 || true
 command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 >/dev/null 2>&1 || true
 shortcut_set
+rule_set
 grep -qw libvirt <<<"$(id -nG)" || echo "Ojo: tu usuario no está en el grupo libvirt (sudo usermod -aG libvirt $USER)"
 
 echo "Listo. Probalo con: $BIN"

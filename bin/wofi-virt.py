@@ -10,6 +10,7 @@
 
 Opciones en ~/.config/wofi-virt/config (ver config.example).
 """
+import json
 import os
 import re
 import shlex
@@ -202,8 +203,109 @@ def manager(*args):
     detached("virt-manager", "--connect", URI, *args)
 
 
-def power_on(vm):
-    """Deja la VM corriendo. Devuelve True si estaba apagada (recién arranca)."""
+# Script de KWin para la ventana de la VM (consola y detalles de virt-manager): nunca
+# suelta, siempre maximizada, y además al frente (MODE "max") o minimizada ("min").
+# Si ya estaba abierta: con "max" la trae maximizada; con "min", si está minimizada la deja
+# así y si no, solo la maximiza. Se descarga sola al terminar.
+WINDOW_JS = """
+const NAME = %s, PLUGIN = %s, MODE = %s;
+// virt-manager trae la ventana al frente (present) justo después de mostrarla: durante
+// este tiempo, si se des-minimiza, se la vuelve a minimizar
+const GUARD_MS = 4000;
+function isVmWindow(w) {
+  return String(w.resourceClass) === "virt-manager" && String(w.caption).indexOf(NAME + " ") === 0;
+}
+function unload() {
+  callDBus("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", PLUGIN);
+}
+function place(w, isNew) {
+  w.setMaximize(true, true);
+  if (MODE === "min") {
+    if (isNew) w.minimized = true;
+  } else {
+    w.minimized = false;
+    workspace.activeWindow = w;  // si ya estaba abierta, la trae al frente
+  }
+}
+// Al frente: la ventana recién creada todavía no acepta el foco, y justo después de
+// mostrarla otra ventana se lo puede quitar (prevención de robo de foco, el menú que se
+// cierra). Durante ACTIVE_MS se le devuelve el foco cada vez que lo pierde.
+const ACTIVE_MS = 5000;
+function keepActive(w) {
+  const t0 = Date.now();
+  let stop = false;
+  function tick() {
+    if (stop) return;
+    if (Date.now() - t0 > ACTIVE_MS) { stop = true; return unload(); }
+    if (workspace.activeWindow !== w) workspace.activeWindow = w;
+  }
+  ["readyForPaintingChanged", "windowShown", "frameGeometryChanged", "activeChanged"]
+    .forEach(function (s) { if (w[s]) w[s].connect(tick); });
+  workspace.windowActivated.connect(tick);
+  tick();
+}
+let done = false;
+function grab(w) {
+  if (done) return;
+  done = true;
+  workspace.windowAdded.disconnect(added);
+  place(w, true);
+  if (MODE !== "min") return keepActive(w);
+  const t0 = Date.now();
+  w.minimizedChanged.connect(function () {
+    if (Date.now() - t0 > GUARD_MS) return unload();  // la restauró el usuario: no se toca
+    if (!w.minimized) w.minimized = true;
+  });
+}
+function added(w) {
+  if (String(w.resourceClass) !== "virt-manager") return;
+  if (isVmWindow(w)) return grab(w);
+  w.captionChanged.connect(function () { if (isVmWindow(w)) grab(w); });
+}
+const open = workspace.windowList().filter(isVmWindow);
+if (open.length) {
+  open.forEach(function (w) { place(w, false); });
+  unload();
+} else {
+  workspace.windowAdded.connect(added);
+}
+"""
+
+
+def kwin(method, *args):
+    return subprocess.run(["gdbus", "call", "--session", "--dest", "org.kde.KWin",
+                           "--object-path", "/Scripting", "--method",
+                           f"org.kde.kwin.Scripting.{method}", *args],
+                          capture_output=True, text=True)
+
+
+def place_window(name, minimized=False):
+    """En Wayland no se puede maximizar ni minimizar una ventana ajena desde afuera: se le
+    pide a KWin. Fuera de KDE Plasma no hace nada y la ventana se abre como venga."""
+    if not shutil.which("gdbus"):
+        return
+    plugin = "wofi-virt-win-" + re.sub(r"[^A-Za-z0-9_-]", "_", name)
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    script = runtime / f"{plugin}.js"
+    mode = "min" if minimized else "max"
+    try:
+        script.write_text(WINDOW_JS % (json.dumps(name), json.dumps(plugin), json.dumps(mode)))
+    except OSError:
+        return
+    kwin("unloadScript", plugin)  # uno viejo, si quedó colgado
+    if kwin("loadScript", str(script), plugin).returncode == 0:
+        kwin("start")
+
+
+def vm_window(name, page="console", minimized=False):
+    place_window(name, minimized)
+    manager(f"--show-domain-{page}", name)
+
+
+def power_on(vm, show=False):
+    """Deja la VM corriendo y su ventana abierta: maximizada al frente si show, si no
+    minimizada (siempre que la acabe de iniciar o reanudar). True si estaba apagada."""
+    started = vm["state"] != "running"
     if vm["state"] == "off":
         virsh_ok("start", vm["name"], what=f"No pude iniciar {vm['name']}")
         notify(f"Iniciando {vm['name']}")
@@ -212,12 +314,13 @@ def power_on(vm):
         notify(f"Reanudada: {vm['name']}")
     booted = vm["state"] == "off"
     vm["state"] = "running"
+    if show or started:
+        vm_window(vm["name"], minimized=not show)
     return booted
 
 
 def console(vm):
-    power_on(vm)
-    manager("--show-domain-console", vm["name"])
+    power_on(vm, show=True)
 
 
 def wait_ip(vm):
@@ -346,7 +449,7 @@ def actions(vm):
     acts = []
     if st == "off":
         acts += [("▶  Iniciar y abrir consola", console),
-                 ("▷  Iniciar sin consola", power_on)]
+                 ("▷  Iniciar con la consola minimizada", power_on)]
     else:
         acts += [("🖥  Abrir consola", console)]
     acts += [("⌨  SSH" + ("  (la inicia y espera la IP)" if st == "off" else ""), ssh)]
@@ -356,7 +459,7 @@ def actions(vm):
                  ("↻  Reiniciar", simple("reboot", "Reiniciándose", "reiniciar")),
                  ("‖  Pausar", simple("suspend", "Pausada", "pausar"))]
     if st == "paused":
-        acts += [("▶  Reanudar", simple("resume", "Reanudada", "reanudar"))]
+        acts += [("▶  Reanudar", power_on)]
     if st != "off":
         acts += [("⚡  Forzar apagado", force_off)]
     acts += [("📷  Crear snapshot", snapshot_create)]
@@ -371,7 +474,7 @@ def actions(vm):
         acts += [("☆  Inicio automático: no (activar)",
                   lambda v: (virsh_ok("autostart", v["name"], what="No pude"),
                              notify(f"{v['name']} va a arrancar con el equipo")))]
-    acts += [("✎  Detalles en virt-manager", lambda v: manager("--show-domain-editor", v["name"]))]
+    acts += [("✎  Detalles en virt-manager", lambda v: vm_window(v["name"], "editor"))]
     return acts
 
 

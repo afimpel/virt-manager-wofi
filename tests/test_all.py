@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-FAKES = ("kitty", "zsh", "ssh", "notify-send", "virt-manager", "wl-copy")
+FAKES = ("kitty", "zsh", "ssh", "notify-send", "virt-manager", "wl-copy", "gdbus")
 
 # virsh falso: el estado de las VMs está en $HOME/vms.json y cada llamada queda en el log
 FAKE_VIRSH = r'''#!/usr/bin/env python3
@@ -87,6 +87,7 @@ class Base(unittest.TestCase):
         self.fake("wofi", FAKE_WOFI)
         self.vms(VMS)
         self.env = {"HOME": str(self.home), "LANG": "C.UTF-8", "WOFI_VIRT_BOOT_WAIT": "0",
+                    "XDG_RUNTIME_DIR": str(self.home),
                     "PATH": f"{self.home}/fake:{os.environ['PATH']}"}
 
     def fake(self, name, body):
@@ -146,6 +147,8 @@ class TestOpen(Base):
         self.assertEqual(self.state("debian13")["state"], "running")
         self.assertEqual(self.calls("virt-manager"),
                          ["virt-manager --connect qemu:///system --show-domain-console debian13"])
+        # al frente y maximizada: el script de KWin va en modo "max"
+        self.assertIn('MODE = "max"', (self.home / "wofi-virt-win-debian13.js").read_text())
 
     def test_click_paused_vm_resumes(self):
         self.answers("‖  sonoma")
@@ -185,6 +188,14 @@ class TestPanel(Base):
     def test_ssh_starts_and_uses_ip(self):
         self.app("--ssh", "debian13", WOFI_VIRT_SSH_USER="root")
         self.assertEqual(self.state("debian13")["state"], "running")
+        # al iniciarla, su consola se abre igual, minimizada por un script de KWin
+        self.assertEqual(self.calls("virt-manager"),
+                         ["virt-manager --connect qemu:///system --show-domain-console debian13"])
+        self.assertTrue([c for c in self.calls("gdbus")
+                         if "loadScript" in c and c.endswith("wofi-virt-win-debian13")])
+        js = (self.home / "wofi-virt-win-debian13.js").read_text()
+        self.assertIn('NAME = "debian13"', js)
+        self.assertIn('MODE = "min"', js)
         launch = self.calls("kitty")[0]
         self.assertIn("--tab-title ssh debian13", launch)
         self.assertTrue(launch.endswith("ssh -o StrictHostKeyChecking=accept-new root@192.168.122.10"))
@@ -210,6 +221,17 @@ class TestPanel(Base):
         self.answers("📷  Crear snapshot", "")
         self.app("--panel", "debian13")
         self.assertRegex(self.state("debian13")["snaps"][0], r"^snap-\d{8}-\d{6}$")
+
+    def test_start_minimized(self):
+        self.answers("▷  Iniciar con la consola minimizada")
+        self.app("--panel", "debian13")
+        self.assertEqual(self.state("debian13")["state"], "running")
+        self.assertEqual(len(self.calls("virt-manager")), 1)
+        self.assertTrue([c for c in self.calls("gdbus") if "loadScript" in c])
+
+    def test_ssh_running_vm_no_console(self):
+        self.app("--ssh", "win7ee")
+        self.assertFalse(self.calls("virt-manager"))
 
     def test_copy_ip(self):
         self.answers("⧉  Copiar IP")
