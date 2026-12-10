@@ -1,0 +1,19 @@
+[Desktop Entry]
+Type=Application
+Name=Máquinas virtuales (wofi)
+Comment=Inicia y abre las VMs de libvirt; panel de control con SSH, apagado y snapshots
+Exec=@BIN@
+Icon=wofi-virt
+Terminal=false
+StartupNotify=false
+Categories=System;Emulator;
+X-KDE-Shortcuts=Meta+Shift+V
+Actions=panel;manager;
+
+[Desktop Action panel]
+Name=Panel de control
+Exec=@BIN@ --panel
+
+[Desktop Action manager]
+Name=Abrir virt-manager
+Exec=virt-manager

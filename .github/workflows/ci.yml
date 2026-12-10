@@ -1,0 +1,41 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["wv-*"]
+  pull_request:
+
+jobs:
+  # Sintaxis, shellcheck y pruebas (con virsh, wofi, kitty y virt-manager falsos: no hace falta tenerlos).
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck desktop-file-utils >/dev/null
+      - run: shellcheck -S warning install.sh
+      - run: |
+          sed 's#@BIN@#/usr/bin/true#' desktop/wofi-virt.desktop.in > /tmp/wofi-virt.desktop
+          desktop-file-validate /tmp/wofi-virt.desktop
+      - run: python -m unittest discover -s tests -v
+
+  # Al empujar un tag wv-AAAAMM-vN.N.N, crea el release con las notas de esa versión en CHANGELOG.md.
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/wv-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Notas de la versión
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^wv-[0-9]{6}-v[0-9]+(\.[0-9]+)*$ ]] || { echo "Tag inválido: $GITHUB_REF_NAME"; exit 1; }
+          awk -v t="## $GITHUB_REF_NAME" '$0==t{f=1;next} /^## /{f=0} f' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "Falta la sección $GITHUB_REF_NAME en CHANGELOG.md"; exit 1; }
+      - run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md
+        env:
+          GH_TOKEN: ${{ github.token }}

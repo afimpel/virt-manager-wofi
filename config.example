@@ -1,0 +1,28 @@
+# Opciones de wofi-virt. install.sh lo copia a ~/.config/wofi-virt/config.
+# Cada una se puede pisar con una variable de entorno: WOFI_VIRT_URI, etc.
+
+# Conexión de libvirt (qemu:///session para las VMs de tu usuario)
+URI=qemu:///system
+
+# Ícono del sistema de cada VM: img (los de icons/), emoji (🐧 🪟 🍎) o none
+ICONS=img
+ICON_SIZE=28
+
+# Socket de control remoto de kitty (el de kitty --listen-on), para el SSH
+KITTY_SOCKET=unix:/tmp/mykitty
+
+# Dónde se abre el SSH: tab (pestaña de la kitty que ya está abierta) o window
+OPEN_IN=tab
+
+# Usuario de SSH para todas las VMs (vacío: el de ~/.ssh/config o el tuyo)
+SSH_USER=
+SSH_OPTS=-o StrictHostKeyChecking=accept-new
+
+# SSH de una VM puntual: usuario, usuario@host (alias de ~/.ssh/config, DNS…)
+# y opciones extra de ssh. Sin host, se usa la IP que le dio libvirt.
+#SSH.debian13=afimpel
+#SSH.alpinelinux_WWW=root -p 2222
+#SSH.ZSvirt-001=admin@zsvirt.lan
+
+# Segundos que espera, al iniciar una VM para SSH, a que tenga IP y atienda el puerto
+BOOT_WAIT=90

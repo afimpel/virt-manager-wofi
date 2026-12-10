@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+# Informes generados y paquetes
+informe-*.pdf
+informe-*.html
+*.tgz
