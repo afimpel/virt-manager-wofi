@@ -30,13 +30,26 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+REPO_URL = "https://github.com/afimpel/virt-manager-wofi"
 HOME = Path.home()
+
+
+def read_version():
+    """La versión está en el archivo VERSION de la raíz del repo (el CI verifica que
+    coincida con el tag wv-AAAAMM-vX.Y.Z)."""
+    try:
+        return (Path(__file__).resolve().parent.parent / "VERSION").read_text().strip()
+    except OSError:
+        return "desconocida"
+
+
+VERSION = read_version()
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "wofi-virt/config"
 DEFAULTS = {"URI": "qemu:///system", "ICONS": "img", "ICON_SIZE": "28",
             "KITTY_SOCKET": "unix:/tmp/mykitty", "OPEN_IN": "tab", "SSH_USER": "",
             "SSH_OPTS": "-o StrictHostKeyChecking=accept-new", "SSH_KEY": "",
             "BOOT_WAIT": "90"}
-PER_VM = ("SSH", "OPEN", "IP", "CLOSE")  # líneas SSH.<vm>=…, OPEN.<vm>=…, etc. del config
+PER_VM = ("SSH", "OPEN", "IP", "CLOSE", "USE_SSH")  # líneas SSH.<vm>=…, OPEN.<vm>=…, etc. del config
 
 
 def read_config():
@@ -61,39 +74,59 @@ def read_config():
     return {k: os.environ.get(f"WOFI_VIRT_{k}", v) for k, v in conf.items()}, per_vm
 
 
-def save_vm_option(prefix, vm, value):
-    """Escribe PREFIX.<vm>=valor en el config (vacío: la saca), sin tocar lo demás."""
-    key = f"{prefix}.{vm}"
+def write_option(key, value, keep_empty=False):
+    """Escribe CLAVE=valor en el config, en su línea si ya estaba (los comentarios y el
+    resto quedan igual). Valor vacío: la saca, salvo keep_empty (CLAVE= vacía)."""
     try:
         lines = CONFIG.read_text().splitlines()
     except OSError:
         lines = []
+    keep = value or keep_empty
     out, done = [], False
     for line in lines:
         if line.partition("=")[0].strip() == key:
-            if value and not done:
+            if keep and not done:
                 out.append(f"{key}={value}")
             done = True
         else:
             out.append(line)
-    if value and not done:
+    if keep and not done:
         out.append(f"{key}={value}")
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
     CONFIG.write_text("\n".join(out) + "\n")
+
+
+def save_vm_option(prefix, vm, value):
+    """Escribe PREFIX.<vm>=valor en el config (vacío: la saca), sin tocar lo demás."""
+    write_option(f"{prefix}.{vm}", value)
     VM_OPTS[prefix][vm] = value
     if not value:
         VM_OPTS[prefix].pop(vm, None)
 
 
+def save_option(key, value):
+    """Una opción global (DEFAULTS). Queda escrita aunque esté vacía: vacía también es un
+    valor (SSH_USER=, SSH_KEY=). Se aplica en este proceso con apply_config()."""
+    write_option(key, value, keep_empty=True)
+    CONF[key] = os.environ.get(f"WOFI_VIRT_{key}", value)
+    apply_config()
+
+
+def apply_config():
+    """Recalcula lo que sale de CONF (al arrancar y cuando el panel guarda la config)."""
+    global URI, KITTY_SOCKET, KITTY_TYPE, BOOT_WAIT
+    URI = CONF["URI"]
+    KITTY_SOCKET = CONF["KITTY_SOCKET"]
+    KITTY_TYPE = "os-window" if CONF["OPEN_IN"] == "window" else "tab"
+    try:
+        BOOT_WAIT = float(CONF["BOOT_WAIT"])
+    except ValueError:
+        BOOT_WAIT = 90
+
+
 CONF, VM_OPTS = read_config()
 SSH_VM = VM_OPTS["SSH"]
-URI = CONF["URI"]
-KITTY_SOCKET = CONF["KITTY_SOCKET"]
-KITTY_TYPE = "os-window" if CONF["OPEN_IN"] == "window" else "tab"
-try:
-    BOOT_WAIT = float(CONF["BOOT_WAIT"])
-except ValueError:
-    BOOT_WAIT = 90
+apply_config()
 ICONS_DIR = Path(__file__).resolve().parent.parent / "icons"
 APP_ICON = ICONS_DIR / "wofi-virt-256.png"
 EMOJI = {"linux": "🐧", "windows": "🪟", "macos": "🍎", "other": "💻"}
@@ -274,11 +307,11 @@ def opens(vm):
     """Qué abre elegirla, según lo marcado en el panel (para mostrarlo en el menú)."""
     o = open_options(vm)
     if not o["ssh"]:
-        return "consola"
+        return "virt-manager"
     if o["front"]:
-        return "consola + SSH"
+        return "virt-manager + SSH"
     # solo SSH: si la tiene que iniciar o reanudar, la consola se abre igual, minimizada
-    return "SSH" if vm["state"] == "running" else "SSH + consola minimizada"
+    return "SSH" if vm["state"] == "running" else "SSH + virt-manager minimizado"
 
 
 def label(vm):
@@ -640,7 +673,13 @@ def ssh_ready(vm):
     return dest, [*shlex.split(CONF["SSH_OPTS"]), *extra]
 
 
+def need_ssh(vm):
+    if not ssh_enabled(vm):
+        die(f"El SSH está desactivado en {vm['name']}: activalo en el panel (pestaña VM)")
+
+
 def ssh(vm):
+    need_ssh(vm)
     dest, opts = ssh_ready(vm)
     in_kitty(f"ssh {vm['name']}", "ssh", *opts, dest, vm=vm["name"], close_always=True)
     start_watch(vm["name"])
@@ -661,6 +700,7 @@ def send_key(vm):
     Si no tenés clave, primero la crea (ssh-keygen te pregunta la frase)."""
     if vm["os"] != "linux":
         die(f"Enviar la clave SSH es solo para VMs Linux ({vm['name']} es {OS_NAME[vm['os']]})")
+    need_ssh(vm)
     dest, opts = ssh_ready(vm)
     if "@" not in dest:
         die(f"Poné el usuario de SSH de {vm['name']} en el panel antes de enviar la clave")
@@ -703,10 +743,19 @@ def copy_ip(vm):
         notify(f"IP de {vm['name']}: {ip}")
 
 
+def ssh_enabled(vm):
+    """USE_SSH.<vm>; si no está, activado salvo en Windows."""
+    value = VM_OPTS["USE_SSH"].get(vm["name"])
+    if value is None:
+        return vm.get("os") != "windows"
+    return value.lower() not in ("no", "0", "false")
+
+
 def open_options(vm):
-    """Qué abre un clic en el menú, según OPEN.<vm> (por defecto, la consola al frente)."""
+    """Qué abre un clic en el menú, según OPEN.<vm> (por defecto, la consola al frente).
+    Con el SSH desactivado en esa VM, nunca lo abre."""
     opts = set(VM_OPTS["OPEN"].get(vm["name"], "front").replace(" ", "").split(","))
-    return {"front": "front" in opts, "ssh": "ssh" in opts}
+    return {"front": "front" in opts, "ssh": "ssh" in opts and ssh_enabled(vm)}
 
 
 def open_vm(vm):

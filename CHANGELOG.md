@@ -2,6 +2,15 @@
 
 Las versiones se llaman `wv-AAAAMM-vN.N.N` (año, mes y versión).
 
+## wv-202612-v2.2.0
+
+- **Panel en pestañas:** **VM** (lo de antes), **Config** y **Acerca de**.
+- **Config:** todas las opciones globales en un formulario agrupado (Conexión, Menú, Terminal, SSH), con Predeterminados / Restablecer / Aplicar como en Preferencias del sistema. Guarda en el config sin tocar los comentarios y se aplica al toque; las que pisa una variable `WOFI_VIRT_*` aparecen deshabilitadas.
+- **Acerca de**, como el de KDE: versión, autor, componentes con sus versiones (Python, Qt, PySide6, libvirt, virt-manager, wofi, kitty, Plasma) y licencia.
+- **SSH activable por VM:** el bloque SSH del panel es un grupo que se activa o desactiva (`USE_SSH.<vm>`); por defecto activado, salvo en Windows. Desactivado, ni el menú ni el panel ofrecen SSH para esa VM, y `--ssh` avisa en vez de conectar.
+- **«virt-manager» en vez de «consola»:** el menú y el panel nombran la ventana como lo que es: `→  virt-manager + SSH`, «Abrir en virt-manager», «Iniciar (virt-manager minimizado)».
+- **Archivo `VERSION`:** la versión está ahí; el código la lee y el CI verifica que el tag coincida.
+
 ## wv-202612-v2.0.0
 
 Versión mayor: el panel de control deja de ser un menú de wofi y pasa a ser una ventana, y elegir una VM ya no abre siempre lo mismo.

@@ -38,6 +38,8 @@ jobs:
           [[ "$GITHUB_REF_NAME" =~ ^wv-[0-9]{6}-v[0-9]+(\.[0-9]+)*$ ]] || { echo "Tag inválido: $GITHUB_REF_NAME"; exit 1; }
           awk -v t="## $GITHUB_REF_NAME" '$0==t{f=1;next} /^## /{f=0} f' CHANGELOG.md > notes.md
           test -s notes.md || { echo "Falta la sección $GITHUB_REF_NAME en CHANGELOG.md"; exit 1; }
+          v=$(cat VERSION)
+          [[ "$GITHUB_REF_NAME" == wv-*-v"$v" ]] || { echo "El tag $GITHUB_REF_NAME no coincide con VERSION ($v)"; exit 1; }
       - run: gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes-file notes.md
         env:
           GH_TOKEN: ${{ github.token }}

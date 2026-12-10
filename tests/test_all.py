@@ -142,6 +142,13 @@ class Base(unittest.TestCase):
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout
 
+    def ssh_on(self, vm):
+        """En Windows el SSH viene desactivado: lo activa en el config."""
+        conf = self.home / ".config/wofi-virt/config"
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        with conf.open("a") as f:
+            f.write(f"USE_SSH.{vm}=yes\n")
+
     def calls(self, name):
         return re.findall(rf"^{name} .*", self.log.read_text(), re.M)
 
@@ -170,7 +177,7 @@ class TestList(Base):
 
 class TestOpen(Base):
     def test_click_off_vm_starts_and_opens_console(self):
-        self.answers("debian13  —  Parrot OS  →  consola")
+        self.answers("debian13  —  Parrot OS  →  virt-manager")
         self.app()
         self.assertEqual(self.state("debian13")["state"], "running")
         self.assertEqual(self.calls("virt-manager"),
@@ -179,12 +186,12 @@ class TestOpen(Base):
         self.assertIn('MODE = "max"', (self.home / "wofi-virt-win-debian13.js").read_text())
 
     def test_click_paused_vm_resumes(self):
-        self.answers("‖  sonoma  →  consola")
+        self.answers("‖  sonoma  →  virt-manager")
         self.app()
         self.assertEqual(self.state("sonoma")["state"], "running")
 
     def test_running_vm_only_console(self):
-        self.answers("●  win7ee  —  192.168.122.20  →  consola")
+        self.answers("●  win7ee  —  192.168.122.20  →  virt-manager")
         self.app()
         self.assertFalse([c for c in self.calls("virsh") if " start " in c])
         self.assertEqual(len(self.calls("virt-manager")), 1)
@@ -225,15 +232,26 @@ class TestOpenOptions(Base):
         self.assertIn('MODE = "max"', (self.home / "wofi-virt-win-win7ee.js").read_text())
 
     def test_menu_shows_what_opens(self):
-        self.conf("OPEN.win7ee=ssh\nOPEN.debian13=ssh\nOPEN.sonoma=front,ssh\n")
+        self.conf("OPEN.win7ee=ssh\nUSE_SSH.win7ee=yes\nOPEN.debian13=ssh\nOPEN.sonoma=front,ssh\n")
         out = self.app("--list")
         self.assertIn("win7ee  —  192.168.122.20  →  SSH\n", out)
-        self.assertIn("debian13  —  Parrot OS  →  SSH + consola minimizada", out)
-        self.assertIn("sonoma  →  consola + SSH", out)
-        self.assertIn("freebsd14  →  consola", out)
+        self.assertIn("debian13  —  Parrot OS  →  SSH + virt-manager minimizado", out)
+        self.assertIn("sonoma  →  virt-manager + SSH", out)
+        self.assertIn("freebsd14  →  virt-manager", out)
+
+    def test_ssh_off_by_default_on_windows(self):
+        self.conf("OPEN.win7ee=front,ssh\nOPEN.debian13=ssh\nUSE_SSH.debian13=no\n")
+        out = self.app("--list")
+        self.assertIn("win7ee  —  192.168.122.20  →  virt-manager\n", out)
+        self.assertIn("debian13  —  Parrot OS  →  virt-manager\n", out)
+        self.app("--open", "win7ee")
+        self.assertFalse(self.calls("kitty"))
+        self.app("--ssh", "win7ee", code=1)
+        self.assertIn("desactivado", self.calls("notify-send")[-1])
+        self.assertFalse(self.calls("kitty"))
 
     def test_menu_click_uses_options(self):
-        self.conf("OPEN.win7ee=ssh\n")
+        self.conf("OPEN.win7ee=ssh\nUSE_SSH.win7ee=yes\n")
         self.answers("●  win7ee  —  192.168.122.20  →  SSH")
         self.app()
         self.assertFalse(self.calls("virt-manager"))  # ya corría: solo el SSH
@@ -249,6 +267,17 @@ class TestOpenOptions(Base):
         self.run_py(code)
         self.assertEqual(path.read_text(), "# mis opciones\nURI=qemu:///system\n"
                                            "SSH.debian13=admin\nOPEN.debian13=ssh\n")
+
+    def test_save_global_option_keeps_comments(self):
+        path = self.conf("# Conexión\nURI=qemu:///system\n# usuario\nSSH_USER=\nSSH.debian13=root\n")
+        code = ("import importlib.util as u, sys; s = u.spec_from_file_location('wv', sys.argv[1]); "
+                "m = u.module_from_spec(s); s.loader.exec_module(m); "
+                "m.save_option('URI', 'qemu:///session'); m.save_option('SSH_USER', 'admin'); "
+                "m.save_option('OPEN_IN', 'window'); "
+                "assert m.URI == 'qemu:///session' and m.KITTY_TYPE == 'os-window', (m.URI, m.KITTY_TYPE)")
+        self.run_py(code)
+        self.assertEqual(path.read_text(), "# Conexión\nURI=qemu:///session\n# usuario\n"
+                                           "SSH_USER=admin\nSSH.debian13=root\nOPEN_IN=window\n")
 
     def run_py(self, code):
         r = subprocess.run([sys.executable, "-c", code, str(REPO / "bin/wofi-virt.py")],
@@ -278,12 +307,13 @@ class TestActions(Base):
     def test_ssh_per_vm_config(self):
         conf = self.home / ".config/wofi-virt/config"
         conf.parent.mkdir(parents=True)
-        conf.write_text("SSH.win7ee=admin@win7.lan -p 2222\n")
+        conf.write_text("SSH.win7ee=admin@win7.lan -p 2222\nUSE_SSH.win7ee=yes\n")
         self.app("--ssh", "win7ee")
         self.assertTrue(self.calls("kitty")[0].endswith("ssh -o StrictHostKeyChecking=accept-new "
                                                         "-p 2222 admin@win7.lan"))
 
     def test_ssh_running_vm_no_console(self):
+        self.ssh_on("win7ee")
         self.app("--ssh", "win7ee")
         self.assertFalse(self.calls("virt-manager"))
 
@@ -362,6 +392,7 @@ class TestNicIp(Base):
 
 class TestCloseOnOff(Base):
     def test_ssh_tab_closes_and_is_marked(self):
+        self.ssh_on("win7ee")
         self.app("--ssh", "win7ee", WOFI_VIRT_SSH_USER="root")
         launch = self.calls("kitty")[0]
         self.assertIn("--var wofi_virt_vm=win7ee", launch)
@@ -484,12 +515,39 @@ assert win.current['name'] == 'win7ee', win.current
 for i in range(win.list.count()):
     win.list.setCurrentRow(i)
     print(win.current['name'])
+assert [win.tabs.tabText(i) for i in range(win.tabs.count())] == ['VM', 'Config', 'Acerca de']
+from PySide6.QtWidgets import QGroupBox
+def ssh_box():
+    return [b for b in win.scroll.widget().findChildren(QGroupBox) if b.title() == 'SSH'][0]
+for i in range(win.list.count()):
+    win.list.setCurrentRow(i)
+    if win.current['name'] in ('win7ee', 'debian13'):
+        assert ssh_box().isChecked() == (win.current['name'] == 'debian13'), win.current['name']
+    if win.current['name'] == 'win7ee':
+        ssh_box().setChecked(True)
+        app.processEvents()
+        assert wv.ssh_enabled(win.current)
+cfg = win.config
+assert not cfg.pending()
+assert not cfg.widgets['BOOT_WAIT'].isEnabled()  # la pisa WOFI_VIRT_BOOT_WAIT
+cfg.set('ICON_SIZE', '40'); cfg.set('OPEN_IN', 'window'); cfg.changed()
+assert cfg.pending() == {'ICON_SIZE': '40', 'OPEN_IN': 'window'}, cfg.pending()
+cfg.apply()
+assert not cfg.pending() and wv.KITTY_TYPE == 'os-window'
+about = win.tabs.widget(2)
+from PySide6.QtWidgets import QLabel
+assert any(l.text() == 'Versión ' + open(os.path.join(os.path.dirname(sys.argv[1]), '..', 'VERSION')).read().strip()
+           for l in about.findChildren(QLabel)), 'sin versión'
 """
         r = subprocess.run([sys.executable, "-c", code, str(REPO / "bin/wofi-virt.py")],
                            env={**self.env, "QT_QPA_PLATFORM": "offscreen"},
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(sorted(r.stdout.split()), sorted(VMS))
+        conf = (self.home / ".config/wofi-virt/config").read_text()
+        self.assertIn("ICON_SIZE=40\n", conf)
+        self.assertIn("OPEN_IN=window\n", conf)
+        self.assertIn("USE_SSH.win7ee=yes\n", conf)
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ SSH_KEY=
 #SSH.alpinelinux_WWW=root -p 2222
 #SSH.ZSvirt-001=admin@zsvirt.lan
 
-# Qué abre elegir una VM en el menú (lo marcás en el panel): front (consola al frente;
+# Qué abre elegir una VM en el menú (lo marcás en el panel): front (virt-manager al frente;
 # si no, minimizada), ssh, las dos separadas por coma o none. Por defecto, front.
 #OPEN.debian13=front,ssh
 
@@ -38,6 +38,10 @@ SSH_KEY=
 
 # Al apagarse la VM se cierran su consola y su pestaña de SSH. Para no hacerlo en una:
 #CLOSE.debian13=no
+
+# SSH de una VM activado o no (el grupo SSH del panel). Por defecto, activado salvo en
+# Windows; desactivado, ni el menú ni el panel ofrecen SSH para esa VM.
+#USE_SSH.win11=yes
 
 # Segundos que espera, al iniciar una VM para SSH, a que tenga IP y atienda el puerto
 BOOT_WAIT=90

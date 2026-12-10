@@ -1,21 +1,29 @@
 """Panel de control de wofi-virt: ventana Qt 6 (con el estilo, los colores y los íconos de
-KDE Plasma), con las VMs a la izquierda y, para la elegida, sus acciones, qué abrir por
-defecto, el SSH (usuario y clave), los snapshots y el inicio automático.
+KDE Plasma) con tres pestañas:
+
+  VM        las VMs a la izquierda y, para la elegida, sus acciones, qué abrir por defecto,
+            el SSH (usuario, IP y clave), los snapshots y el inicio automático
+  Config    las opciones globales del config, con Predeterminados / Restablecer / Aplicar
+  Acerca de versión, autor, componentes y licencia, como el «Acerca de» de KDE
 
 La ventana solo muestra y confirma: cada acción la corre `wofi-virt --do <acción> <vm>`
 en segundo plano, así un SSH que espera a que arranque la VM no la congela, y los
 errores llegan como notificación, igual que desde el menú.
 """
+import os
+import platform
 import subprocess
 import sys
 import threading
 
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QIcon
-from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, QFrame,
-                               QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-                               QPushButton, QScrollArea, QSplitter, QToolBar, QVBoxLayout,
+import PySide6
+from PySide6.QtCore import QObject, QSize, Qt, QTimer, QUrl, Signal, qVersion
+from PySide6.QtGui import QDesktopServices, QFont, QIcon
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialogButtonBox,
+                               QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
+                               QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QMainWindow, QMessageBox, QPushButton, QScrollArea, QSpinBox,
+                               QSplitter, QTabWidget, QTextBrowser, QToolBar, QVBoxLayout,
                                QWidget)
 
 STATE = {"running": "corriendo", "paused": "pausada", "off": "apagada"}
@@ -65,7 +73,13 @@ class Panel(QMainWindow):
         split.addWidget(self.scroll)
         split.setStretchFactor(1, 1)
         split.setSizes([300, 700])
-        self.setCentralWidget(split)
+
+        self.tabs = QTabWidget(documentMode=True)
+        self.tabs.addTab(split, icon("computer", "virt-manager"), "VM")
+        self.config = ConfigPage(wv, self.reload)
+        self.tabs.addTab(self.config, icon("configure", "preferences-system"), "Config")
+        self.tabs.addTab(AboutPage(wv, self.bg), icon("help-about"), "Acerca de")
+        self.setCentralWidget(self.tabs)
 
         self.fill_list(name)
         self.timer = QTimer(self, interval=REFRESH_MS, timeout=self.tick)
@@ -152,7 +166,7 @@ class Panel(QMainWindow):
                              "Iniciar y abrir")
 
         def describe(o):
-            what = ["consola al frente" if o["front"] or not o["ssh"] else "consola minimizada"]
+            what = ["virt-manager al frente" if o["front"] or not o["ssh"] else "virt-manager minimizado"]
             opener.setToolTip("Como desde el menú: " + " + ".join(what + ["SSH"] * o["ssh"]))
         describe(o)
         opener.setDefault(True)
@@ -164,11 +178,13 @@ class Panel(QMainWindow):
         # Acciones según el estado
         acts = []
         if st == "off":
-            acts += [("Iniciar y abrir consola", ("media-playback-start",), "console"),
-                     ("Iniciar (consola minimizada)", ("go-down", "window-minimize"), "start-min")]
+            acts += [("Iniciar y abrir virt-manager", ("media-playback-start",), "console"),
+                     ("Iniciar (virt-manager minimizado)", ("go-down", "window-minimize"), "start-min")]
         else:
-            acts += [("Abrir consola", ("video-display", "computer"), "console")]
-        acts += [("SSH", ("utilities-terminal", "konsole"), "ssh")]
+            acts += [("Abrir en virt-manager", ("video-display", "computer"), "console")]
+        use_ssh = wv.ssh_enabled(vm)
+        if use_ssh:
+            acts += [("SSH", ("utilities-terminal", "konsole"), "ssh")]
         if st == "running":
             acts += [("Copiar IP", ("edit-copy",), "copy-ip"),
                      ("Apagar", ("system-shutdown",), "shutdown"),
@@ -196,10 +212,12 @@ class Panel(QMainWindow):
         # Qué abre un clic en el menú
         box = QGroupBox("Al abrirla (desde el menú o desde acá)")
         v = QVBoxLayout(box)
-        front = QCheckBox("Abrir la consola al frente (si no, se abre minimizada)")
+        front = QCheckBox("Abrir virt-manager al frente (si no, se abre minimizado)")
         front.setChecked(o["front"])
-        sshc = QCheckBox("Abrir SSH en kitty")
+        sshc = QCheckBox("Abrir SSH en kitty" if use_ssh else
+                         "Abrir SSH en kitty (el SSH está desactivado en esta VM)")
         sshc.setChecked(o["ssh"])
+        sshc.setEnabled(use_ssh)
 
         def save():
             opts = [k for k, c in (("front", front), ("ssh", sshc)) if c.isChecked()]
@@ -209,7 +227,7 @@ class Panel(QMainWindow):
         sshc.toggled.connect(save)
         v.addWidget(front)
         v.addWidget(sshc)
-        closing = QCheckBox("Al apagarse la VM, cerrar su consola y su pestaña de SSH")
+        closing = QCheckBox("Al apagarse la VM, cerrar su virt-manager y su pestaña de SSH")
         closing.setChecked(wv.close_on_off(vm["name"]))
         closing.toggled.connect(lambda on: wv.save_vm_option("CLOSE", vm["name"], "" if on else "no"))
         v.addWidget(closing)
@@ -220,6 +238,16 @@ class Panel(QMainWindow):
 
         # SSH
         box = QGroupBox("SSH")
+        # como los grupos activables de KDE: destildado, se apaga todo el bloque
+        box.setCheckable(True)
+        box.setChecked(use_ssh)
+        box.setToolTip("Por defecto, activado salvo en las VMs Windows")
+
+        def toggle_ssh(on):
+            default = vm["os"] != "windows"
+            wv.save_vm_option("USE_SSH", vm["name"], "" if on == default else ("yes" if on else "no"))
+            QTimer.singleShot(0, lambda: self.show_vm(vm))  # botones y checkbox de SSH
+        box.toggled.connect(toggle_ssh)
         form = QFormLayout(box)
         user = QLineEdit(wv.SSH_VM.get(vm["name"], ""))
         user.setPlaceholderText(wv.CONF["SSH_USER"] or "usuario, usuario@host u opciones (-p 2222)")
@@ -257,7 +285,7 @@ class Panel(QMainWindow):
             row.addWidget(check)
             row.addWidget(status, 1)
             form.addRow("Clave:", row)
-            if st == "running":
+            if st == "running" and use_ssh:
                 self.check_key(vm, status)
         lay.addWidget(box)
 
@@ -352,6 +380,277 @@ class Panel(QMainWindow):
         box.exec()
         if box.clickedButton() is ok:
             then()
+
+
+def big_title(text, scale=1.6):
+    lbl = QLabel(text)
+    f = QFont(lbl.font())
+    f.setPointSizeF(f.pointSizeF() * scale)
+    f.setBold(True)
+    lbl.setFont(f)
+    return lbl
+
+
+def dim(text, wrap=True):
+    lbl = QLabel(text, wordWrap=wrap)
+    lbl.setEnabled(False)  # gris, como los textos de ayuda de Plasma
+    return lbl
+
+
+# Opciones globales del config: (grupo, [(clave, etiqueta, tipo, extra, ayuda)])
+FIELDS = [
+    ("Conexión", [
+        ("URI", "Conexión de libvirt:", "edit-combo", ["qemu:///system", "qemu:///session"],
+         "qemu:///session para las VMs de tu usuario"),
+    ]),
+    ("Menú (wofi)", [
+        ("ICONS", "Ícono de cada sistema:", "choice",
+         [("img", "Imágenes"), ("emoji", "Emoji (🐧 🪟 🍎)"), ("none", "Ninguno")], ""),
+        ("ICON_SIZE", "Tamaño de los íconos:", "spin", (16, 96, " px"), ""),
+    ]),
+    ("Terminal (kitty)", [
+        ("KITTY_SOCKET", "Socket de control remoto:", "line", None,
+         "El de kitty --listen-on"),
+        ("OPEN_IN", "El SSH se abre en:", "choice",
+         [("tab", "Una pestaña de la kitty abierta"), ("window", "Una ventana nueva")], ""),
+    ]),
+    ("SSH", [
+        ("SSH_USER", "Usuario para todas:", "line", None,
+         "Vacío: el de ~/.ssh/config o el tuyo. Cada VM puede tener el suyo en la pestaña VM."),
+        ("SSH_OPTS", "Opciones de ssh:", "line", None, "Para todas las VMs"),
+        ("SSH_KEY", "Clave pública a enviar:", "file", None,
+         "Vacío: ~/.ssh/id_ed25519.pub, id_ecdsa o id_rsa (si no hay, la crea)"),
+        ("BOOT_WAIT", "Espera al iniciar para SSH:", "spin", (0, 600, " s"),
+         "Cuánto espera a que la VM tenga IP y atienda el puerto"),
+    ]),
+]
+
+
+class ConfigPage(QWidget):
+    """Las opciones globales, al estilo de Preferencias del sistema de Plasma."""
+    def __init__(self, wv, applied):
+        super().__init__()
+        self.wv, self.applied, self.widgets = wv, applied, {}
+        outer = QVBoxLayout(self)
+        scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(20, 16, 20, 16)
+        where = str(wv.CONFIG).replace(str(wv.HOME), "~", 1)
+        lay.addWidget(dim(f"Se guardan en {where}. Lo de cada VM (usuario, IP, qué abrir) "
+                          "está en la pestaña VM."))
+        for group, fields in FIELDS:
+            box = QGroupBox(group)
+            form = QFormLayout(box)
+            form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+            for key, text, kind, extra, help_ in fields:
+                w = self.make(key, kind, extra)
+                if help_:
+                    w.setToolTip(help_)
+                if os.environ.get(f"WOFI_VIRT_{key}") is not None:
+                    w.setEnabled(False)
+                    w.setToolTip(f"La pisa la variable de entorno WOFI_VIRT_{key}")
+                form.addRow(text, w)
+                if help_:
+                    form.addRow("", dim(help_, wrap=False))
+            lay.addWidget(box)
+        lay.addStretch(1)
+        scroll.setWidget(page)
+        outer.addWidget(scroll)
+
+        self.buttons = QDialogButtonBox(QDialogButtonBox.RestoreDefaults |
+                                        QDialogButtonBox.Reset | QDialogButtonBox.Apply)
+        self.buttons.button(QDialogButtonBox.RestoreDefaults).setText("Predeterminados")
+        self.buttons.button(QDialogButtonBox.Reset).setText("Restablecer")
+        self.buttons.button(QDialogButtonBox.Apply).setText("Aplicar")
+        self.buttons.button(QDialogButtonBox.RestoreDefaults).clicked.connect(
+            lambda: self.load(self.wv.DEFAULTS))
+        self.buttons.button(QDialogButtonBox.Reset).clicked.connect(lambda: self.load(self.wv.CONF))
+        self.buttons.button(QDialogButtonBox.Apply).clicked.connect(self.apply)
+        outer.addWidget(self.buttons)
+        self.load(wv.CONF)
+
+    def make(self, key, kind, extra):
+        if kind == "edit-combo":
+            w = QComboBox(editable=True)
+            w.addItems(extra)
+            w.currentTextChanged.connect(self.changed)
+        elif kind == "choice":
+            w = QComboBox()
+            for value, text in extra:
+                w.addItem(text, value)
+            w.currentIndexChanged.connect(self.changed)
+        elif kind == "spin":
+            lo, hi, suffix = extra
+            w = QSpinBox(minimum=lo, maximum=hi, suffix=suffix)
+            w.valueChanged.connect(self.changed)
+        elif kind == "file":
+            w = QWidget()
+            row = QHBoxLayout(w)
+            row.setContentsMargins(0, 0, 0, 0)
+            w.line = QLineEdit()
+            w.line.setClearButtonEnabled(True)
+            w.line.setPlaceholderText("automática")
+            w.line.textChanged.connect(self.changed)
+            pick = QPushButton(icon("document-open"), "Elegir…")
+            pick.clicked.connect(lambda: self.pick_key(w.line))
+            row.addWidget(w.line, 1)
+            row.addWidget(pick)
+        else:
+            w = QLineEdit()
+            w.setClearButtonEnabled(True)
+            w.textChanged.connect(self.changed)
+        w.kind = kind
+        self.widgets[key] = w
+        return w
+
+    def pick_key(self, line):
+        path, _ = QFileDialog.getOpenFileName(self, "Clave pública SSH",
+                                              str(self.wv.HOME / ".ssh"),
+                                              "Claves públicas (*.pub);;Todos (*)")
+        if path:
+            line.setText(path.replace(str(self.wv.HOME), "~", 1))
+
+    def get(self, key):
+        w = self.widgets[key]
+        if w.kind == "edit-combo":
+            return w.currentText().strip()
+        if w.kind == "choice":
+            return w.currentData()
+        if w.kind == "spin":
+            return str(w.value())
+        if w.kind == "file":
+            return w.line.text().strip()
+        return w.text().strip()
+
+    def set(self, key, value):
+        w = self.widgets[key]
+        w.blockSignals(True)
+        if w.kind == "edit-combo":
+            w.setCurrentText(value)
+        elif w.kind == "choice":
+            w.setCurrentIndex(max(0, w.findData(value)))
+        elif w.kind == "spin":
+            try:
+                w.setValue(int(float(value)))
+            except ValueError:
+                w.setValue(int(self.wv.DEFAULTS[key]))
+        elif w.kind == "file":
+            w.line.blockSignals(True)
+            w.line.setText(value)
+            w.line.blockSignals(False)
+        else:
+            w.setText(value)
+        w.blockSignals(False)
+
+    def load(self, values):
+        for key in self.widgets:
+            self.set(key, values.get(key, self.wv.DEFAULTS[key]))
+        self.changed()
+
+    def pending(self):
+        return {k: self.get(k) for k in self.widgets
+                if self.widgets[k].isEnabled() and self.get(k) != self.wv.CONF.get(k, "")}
+
+    def changed(self, *_):
+        dirty = bool(self.pending())
+        self.buttons.button(QDialogButtonBox.Apply).setEnabled(dirty)
+        self.buttons.button(QDialogButtonBox.Reset).setEnabled(dirty)
+        defaults = all(self.get(k) == self.wv.DEFAULTS[k] for k in self.widgets)
+        self.buttons.button(QDialogButtonBox.RestoreDefaults).setEnabled(not defaults)
+
+    def apply(self):
+        for key, value in self.pending().items():
+            self.wv.save_option(key, value)
+        self.changed()
+        self.applied()
+
+
+def version_of(cmd):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+        out = (r.stdout or r.stderr).strip().splitlines()
+        return out[0] if out else "—"
+    except (OSError, subprocess.TimeoutExpired):
+        return "no instalado"
+
+
+class AboutPage(QWidget):
+    """Como el «Acerca de» de las aplicaciones de KDE."""
+    def __init__(self, wv, bg):
+        super().__init__()
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 16, 20, 16)
+        top = QHBoxLayout()
+        pic = QLabel()
+        pic.setPixmap(QIcon(str(wv.APP_ICON)).pixmap(96, 96))
+        top.addWidget(pic, 0, Qt.AlignTop)
+        texts = QVBoxLayout()
+        texts.addWidget(big_title("wofi-virt", 2.0))
+        texts.addWidget(QLabel(f"Versión {wv.VERSION}"))
+        texts.addWidget(QLabel("Lanzador de máquinas virtuales de libvirt para KDE Plasma"))
+        texts.addStretch(1)
+        top.addLayout(texts, 1)
+        lay.addLayout(top)
+
+        tabs = QTabWidget()
+        about = QLabel(
+            "<p>Tus máquinas virtuales de libvirt a un atajo de teclado: las elegís en wofi, "
+            "cada una con el ícono de su sistema, y se abren en virt-manager, siempre "
+            "maximizadas o minimizadas. Con panel de control, SSH en kitty, envío de la "
+            "clave SSH, snapshots y cierre al apagarse.</p>"
+            "<p>© 2026 Alvaro Fimpel</p>"
+            f'<p><a href="{wv.REPO_URL}">{wv.REPO_URL}</a></p>'
+            '<p>Licencia: <a href="#licencia">MIT</a></p>'
+            "<p><small>Proyecto independiente, sin relación con Red Hat ni con el proyecto "
+            "virt-manager.</small></p>", wordWrap=True, openExternalLinks=False,
+            alignment=Qt.AlignTop)
+        about.setTextInteractionFlags(Qt.TextBrowserInteraction)
+        about.linkActivated.connect(lambda url: tabs.setCurrentIndex(3) if url == "#licencia"
+                                    else QDesktopServices.openUrl(QUrl(url)))
+        about.setContentsMargins(12, 12, 12, 12)
+        tabs.addTab(about, "Acerca de")
+
+        author = QLabel(
+            "<p><b>Alvaro Fimpel</b><br>Autor</p>"
+            '<p><a href="https://github.com/afimpel">github.com/afimpel</a></p>'
+            "<p>Hecho con la ayuda de Claude Code.</p>", wordWrap=True, openExternalLinks=True,
+            alignment=Qt.AlignTop)
+        author.setContentsMargins(12, 12, 12, 12)
+        tabs.addTab(author, "Autor")
+
+        comps = QWidget()
+        form = QFormLayout(comps)
+        form.setContentsMargins(12, 12, 12, 12)
+        form.addRow("wofi-virt:", QLabel(wv.VERSION))
+        form.addRow("Python:", QLabel(platform.python_version()))
+        form.addRow("Qt:", QLabel(qVersion()))
+        form.addRow("PySide6:", QLabel(PySide6.__version__))
+        slow = {"libvirt (virsh):": ["virsh", "--version"],
+                "virt-manager:": ["virt-manager", "--version"],
+                "wofi:": ["wofi", "--version"], "kitty:": ["kitty", "--version"],
+                "KDE Plasma:": ["plasmashell", "--version"]}
+        labels = {}
+        for name in slow:
+            labels[name] = QLabel("…")
+            form.addRow(name, labels[name])
+
+        def done(res):
+            for name, text in res.items():
+                try:
+                    labels[name].setText(text)
+                except RuntimeError:
+                    pass
+        bg(lambda: {n: version_of(c) for n, c in slow.items()}, done)
+        tabs.addTab(comps, "Componentes")
+
+        lic = QTextBrowser(openExternalLinks=True)
+        try:
+            lic.setPlainText((wv.ICONS_DIR.parent / "LICENSE").read_text())
+        except OSError:
+            lic.setPlainText("MIT")
+        tabs.addTab(lic, "Licencia")
+        lay.addWidget(tabs, 1)
 
 
 def run(wv, vms, name=None):
