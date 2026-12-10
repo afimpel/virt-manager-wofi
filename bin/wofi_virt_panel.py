@@ -23,7 +23,7 @@ from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QPainter, QPe
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialogButtonBox,
                                QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-                               QMainWindow, QMessageBox, QPushButton, QScrollArea, QSpinBox,
+                               QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
                                QSplitter, QTabWidget, QTextBrowser, QToolBar, QVBoxLayout,
                                QWidget)
 
@@ -304,9 +304,7 @@ class Panel(QMainWindow):
                      ("Iniciar (virt-manager minimizado)", ("go-down", "window-minimize"), "start-min")]
         else:
             acts += [("Abrir en virt-manager", ("video-display", "computer"), "console")]
-        use_ssh = wv.ssh_enabled(vm)
-        if use_ssh:
-            acts += [("SSH", ("utilities-terminal", "konsole"), "ssh")]
+        use_ssh = wv.ssh_enabled(vm)  # el botón SSH va en el grupo SSH → General
         if st == "running":
             acts += [("Copiar IP", ("edit-copy",), "copy-ip")]
         acts += [("Detalles en virt-manager", ("document-properties", "configure"), "details")]
@@ -389,7 +387,25 @@ class Panel(QMainWindow):
         ssh_tabs = QTabWidget()
         box_lay.addWidget(ssh_tabs)
         general = QWidget()
-        form = QFormLayout(general)
+        cols = QHBoxLayout(general)  # 50/50: a la izquierda los datos, a la derecha el botón SSH
+        left = QWidget()
+        form = QFormLayout(left)
+        form.setContentsMargins(0, 0, 0, 0)
+        cols.addWidget(left, 1)
+        if st == "running":  # solo con la VM prendida
+            go = QPushButton(icon("utilities-terminal", "konsole"), "SSH")
+            go.setToolTip("Abre el SSH en kitty")
+            go.setIconSize(QSize(32, 32))
+            go.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+            f = QFont(go.font())
+            f.setPointSizeF(f.pointSizeF() * 1.4)
+            f.setBold(True)
+            go.setFont(f)
+            go.clicked.connect(lambda: self.do("ssh", vm))
+            cols.addWidget(go, 1)
+            self.ssh_button = go
+        else:
+            self.ssh_button = None
         ssh_tabs.addTab(general, "General")
         self.ssh_tabs = ssh_tabs
         user = QLineEdit(wv.SSH_VM.get(vm["name"], ""))

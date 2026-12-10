@@ -770,8 +770,11 @@ def action_texts():
 select('win7ee')
 assert power_tips() == ['Apagar (ACPI)', 'Reiniciar', 'Pausar', 'Forzar apagado (como desenchufarla)'], power_tips()
 assert not {'Apagar', 'Reiniciar', 'Pausar', 'Forzar apagado'} & set(action_texts()), action_texts()
+assert 'SSH' not in action_texts(), 'el SSH va en el grupo SSH, no en Acciones'
+assert win.ssh_button is not None and win.ssh_button.text() == 'SSH', 'prendida: botón SSH en General'
 select('debian13')
 assert power_tips() == [], 'apagada: sin botones de energía'
+assert win.ssh_button is None, 'apagada: sin botón SSH'
 win.current['state'] = 'paused'; win.show_vm(win.current)
 assert power_tips() == ['Reanudar', 'Forzar apagado (como desenchufarla)'], power_tips()
 win.current['state'] = 'off'

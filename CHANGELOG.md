@@ -2,6 +2,10 @@
 
 Las versiones se llaman `wv-AAAAMM-vN.N.N` (año, mes y versión).
 
+## Sin publicar
+
+- **El botón SSH pasa al grupo SSH:** sale de Acciones y va en la pestaña General, que queda en dos columnas iguales: a la izquierda usuario, consola y espera; a la derecha un botón **SSH** grande. Solo aparece con la VM prendida.
+
 ## wv-202612-v2.4.0
 
 - **Botones de energía al lado de «Abrir»:** apagar (ACPI), reiniciar, pausar / reanudar y forzar el apagado pasan a botones cuadrados de color, solo con ícono y tooltip (rojo, naranja, amarillo / verde, bordó), a la derecha de «Abrir»; forzar sigue pidiendo confirmación. Salen del grupo Acciones, que queda con abrir en virt-manager, SSH, copiar la IP y detalles. «Iniciar y abrir» (la VM apagada o pausada) también va en verde.
