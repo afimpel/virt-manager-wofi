@@ -43,5 +43,11 @@ SSH_KEY=
 # Windows; desactivado, ni el menú ni el panel ofrecen SSH para esa VM.
 #USE_SSH.win11=yes
 
+# Consola con la que entra el SSH: bash, sh o ash (vacío: la que trae la VM)
+#SHELL.alpine-www=ash
+
+# Espera al iniciarla para SSH, en segundos (si no está, BOOT_WAIT)
+#WAIT.win11=180
+
 # Segundos que espera, al iniciar una VM para SSH, a que tenga IP y atienda el puerto
 BOOT_WAIT=90

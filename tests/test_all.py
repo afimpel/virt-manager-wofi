@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-FAKES = ("kitty", "zsh", "ssh", "notify-send", "virt-manager", "wl-copy", "gdbus")
+FAKES = ("kitty", "ssh", "notify-send", "virt-manager", "wl-copy", "gdbus")
 
 # virsh falso: el estado de las VMs está en $HOME/vms.json y cada llamada queda en el log
 FAKE_VIRSH = r'''#!/usr/bin/env python3
@@ -37,6 +37,8 @@ elif cmd == "dumpxml":
           f'<libosinfo:libosinfo>{os_el}</libosinfo:libosinfo></metadata></domain>')
 elif cmd == "domifaddr":
     v = vms[rest[0]]
+    if v["state"] == "running" and v.get("lo"):  # el agente informa primero la loopback
+        print(" lo 00:00:00:00:00:00 ipv4 127.0.0.1/8")
     if v["state"] == "running" and v.get("ip"):
         print(f" vnet0 52:54:00:00:00:01 ipv4 {v['ip']}/24")
 elif cmd in ("start", "resume"):
@@ -72,6 +74,9 @@ echo "ip $*" >> "$HOME/calls.log"
 case "$*" in
   *"-o addr show dev virbr9"*) echo "9: virbr9    inet 10.99.0.1/30 brd 10.99.0.3 scope global virbr9" ;;
   *"neigh show dev virbr9"*) cat "$HOME/neigh" 2>/dev/null ;;
+  *"-o addr show") printf '%s\n' "1: lo    inet 127.0.0.1/8 scope host lo" \
+      "2: enp7s0    inet 192.168.8.2/21 scope global enp7s0" \
+      "9: virbr9    inet 10.99.0.1/30 brd 10.99.0.3 scope global virbr9" ;;
 esac
 '''
 
@@ -141,6 +146,11 @@ class Base(unittest.TestCase):
                            env={**self.env, **env}, capture_output=True, text=True)
         self.assertEqual(r.returncode, code, r.stdout + r.stderr)
         return r.stdout
+
+    def run_py(self, code):
+        r = subprocess.run([sys.executable, "-c", code, str(REPO / "bin/wofi-virt.py")],
+                           env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def ssh_on(self, vm):
         """En Windows el SSH viene desactivado: lo activa en el config."""
@@ -250,6 +260,58 @@ class TestOpenOptions(Base):
         self.assertIn("desactivado", self.calls("notify-send")[-1])
         self.assertFalse(self.calls("kitty"))
 
+    def test_ssh_shell_per_vm(self):
+        self.conf("SSH.debian13=root\nSHELL.debian13=ash\n")
+        self.app("--ssh", "debian13")
+        self.assertIn("-t root@192.168.122.10 exec ash -l", self.calls("kitty")[0])
+
+    def test_ssh_default_shell(self):
+        self.conf("SSH.debian13=root\nSHELL.debian13=\n")
+        self.app("--ssh", "debian13")
+        launch = self.calls("kitty")[0]
+        self.assertTrue(launch.endswith("root@192.168.122.10"), launch)
+        self.assertNotIn(" -t ", launch)
+
+    def test_wait_per_vm_or_global(self):
+        self.conf("WAIT.debian13=12\nWAIT.sonoma=x\n")  # global: WOFI_VIRT_BOOT_WAIT=0
+        code = ("import importlib.util as u, sys; s = u.spec_from_file_location('wv', sys.argv[1]); "
+                "m = u.module_from_spec(s); s.loader.exec_module(m); "
+                "w = {n: m.boot_wait({'name': n}) for n in ('debian13', 'sonoma', 'fedora')}; "
+                "assert w == {'debian13': 12.0, 'sonoma': 0.0, 'fedora': 0.0}, w")
+        self.run_py(code)
+
+    WAIT_CODE = """
+import importlib.util as u, sys
+s = u.spec_from_file_location('wv', sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m)
+seq = iter(STATES); waited = []
+m.port_open = lambda h, p: next(seq)
+m.time.sleep = lambda s: None
+m.notify = lambda msg, **k: waited.append(msg)
+m.VM_OPTS['WAIT']['debian13'] = '30'
+"""
+
+    def test_port_already_open_no_wait(self):
+        self.run_py(self.WAIT_CODE.replace("STATES", "[True]") +
+                    "assert m.wait_port({'name': 'debian13'}, '192.168.122.10', 22)\n"
+                    "assert not waited, waited")
+
+    def test_port_waits_until_open(self):
+        self.run_py(self.WAIT_CODE.replace("STATES", "[False, False, False, True]") +
+                    "assert m.wait_port({'name': 'debian13'}, '192.168.122.10', 22)\n"
+                    "assert len(waited) == 1 and 'Esperando el SSH' in waited[0], waited")
+
+    def test_front_and_ssh_waits_for_port(self):
+        """virt-manager + SSH: power_on la arranca antes, y el SSH igual espera el puerto."""
+        self.conf("OPEN.debian13=front,ssh\nSSH.debian13=root\n")
+        code = ("import importlib.util as u, sys; s = u.spec_from_file_location('wv', sys.argv[1]); "
+                "m = u.module_from_spec(s); s.loader.exec_module(m); got = []; "
+                "m.VM_OPTS['WAIT']['debian13'] = '30'; "
+                "m.wait_port = lambda vm, h, p: got.append((h, p)); "
+                "m.in_kitty = lambda *a, **k: None; m.start_watch = lambda n: None; "
+                "m.open_vm([v for v in m.load_vms() if v['name'] == 'debian13'][0]); "
+                "assert got == [('192.168.122.10', 22)], got")
+        self.run_py(code)
+
     def test_menu_click_uses_options(self):
         self.conf("OPEN.win7ee=ssh\nUSE_SSH.win7ee=yes\n")
         self.answers("●  win7ee  —  192.168.122.20  →  SSH")
@@ -278,11 +340,6 @@ class TestOpenOptions(Base):
         self.run_py(code)
         self.assertEqual(path.read_text(), "# Conexión\nURI=qemu:///session\n# usuario\n"
                                            "SSH_USER=admin\nSSH.debian13=root\nOPEN_IN=window\n")
-
-    def run_py(self, code):
-        r = subprocess.run([sys.executable, "-c", code, str(REPO / "bin/wofi-virt.py")],
-                           env=self.env, capture_output=True, text=True)
-        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class TestActions(Base):
@@ -366,6 +423,128 @@ class TestFixedIp(Base):
         self.assertIn("debian13  —  Parrot OS  —  10.0.0.50", self.app("--list"))
 
 
+class TestNotTheHost(Base):
+    """El SSH nunca tiene que terminar en la PC anfitriona: ni por la loopback que informa
+    el agente de la VM ni por una IP fija que sea de la PC."""
+    def test_agent_loopback_only_is_not_an_ip(self):
+        data = json.loads(json.dumps(VMS))
+        data["win7ee"].update(lo=True, ip=None)
+        self.vms(data)
+        self.ssh_on("win7ee")
+        self.app("--ssh", "win7ee", WOFI_VIRT_SSH_USER="root", code=1)
+        self.assertFalse(self.calls("kitty"))
+        self.assertNotIn("127.0.0.1", self.app("--list"))
+
+    def test_agent_loopback_first_takes_real_ip(self):
+        data = json.loads(json.dumps(VMS))
+        data["win7ee"]["lo"] = True
+        self.vms(data)
+        self.ssh_on("win7ee")
+        self.app("--ssh", "win7ee", WOFI_VIRT_SSH_USER="root")
+        self.assertTrue(self.calls("kitty")[0].endswith("root@192.168.122.20"))
+
+    def test_fixed_ip_of_the_host_refused(self):
+        conf = self.home / ".config/wofi-virt/config"
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        conf.write_text("IP.win7ee=192.168.8.2\nUSE_SSH.win7ee=yes\n")
+        self.app("--ssh", "win7ee", WOFI_VIRT_SSH_USER="root", code=1)
+        self.assertIn("es de esta PC", self.calls("notify-send")[-1])
+        self.assertFalse(self.calls("kitty"))
+
+
+class TestNotTheHostCustom(Base):
+    def test_custom_localhost_refused(self):
+        for target in ("root@localhost", "afimpel@127.0.1.1", "root@192.168.8.2"):
+            conf = self.home / ".config/wofi-virt/config"
+            conf.parent.mkdir(parents=True, exist_ok=True)
+            conf.write_text(f"SSH.win7ee={target}\nUSE_SSH.win7ee=yes\n")
+            self.app("--ssh", "win7ee", code=1)
+            self.assertIn("apunta a esta PC", self.calls("notify-send")[-1])
+        self.assertFalse(self.calls("kitty"))
+
+
+class TestSshCommands(Base):
+    """Comando custom y poweroff / reboot por la TTY del SSH (win7ee corre; debian13 no)."""
+    def test_custom_command(self):
+        self.ssh_on("win7ee")
+        self.app("--do", "ssh-cmd", "win7ee", "df -h /", WOFI_VIRT_SSH_USER="root")
+        launch = self.calls("kitty")[0]
+        self.assertIn("--tab-title comando win7ee", launch)
+        self.assertIn("-o BatchMode=yes -t root@192.168.122.20 df -h /", launch)
+        self.assertIn("[código", launch)
+
+    def test_poweroff_root_no_sudo(self):
+        self.ssh_on("win7ee")
+        self.app("--do", "ssh-poweroff", "win7ee", WOFI_VIRT_SSH_USER="root")
+        self.assertTrue(self.calls("kitty")[0].endswith("-t root@192.168.122.20 poweroff"))
+
+    def test_reboot_user_with_sudo(self):
+        self.ssh_on("win7ee")
+        self.app("--do", "ssh-reboot", "win7ee", WOFI_VIRT_SSH_USER="admin")
+        self.assertTrue(self.calls("kitty")[0].endswith("-t admin@192.168.122.20 sudo reboot"))
+
+    def test_macos_power_uses_shutdown(self):
+        data = json.loads(json.dumps(VMS))
+        data["sonoma"].update(state="running", ip="192.168.122.30")
+        self.vms(data)
+        self.app("--do", "ssh-poweroff", "sonoma", WOFI_VIRT_SSH_USER="admin")
+        self.app("--do", "ssh-reboot", "sonoma", WOFI_VIRT_SSH_USER="admin")
+        kitty = self.calls("kitty")
+        self.assertTrue(kitty[0].endswith("-t admin@192.168.122.30 sudo shutdown -h now"), kitty[0])
+        self.assertTrue(kitty[1].endswith("-t admin@192.168.122.30 sudo shutdown -r now"), kitty[1])
+
+    def test_vm_off_refused(self):
+        self.app("--do", "ssh-cmd", "debian13", "uptime", WOFI_VIRT_SSH_USER="root", code=1)
+        self.assertIn("no está corriendo", self.calls("notify-send")[-1])
+        self.assertEqual(self.state("debian13")["state"], "off")  # no la arranca
+        self.assertFalse(self.calls("kitty"))
+
+    def test_wraps_in_real_bash(self):
+        code = ("import importlib.util as u, subprocess, sys; s = u.spec_from_file_location('wv', sys.argv[1]); "
+                "m = u.module_from_spec(s); s.loader.exec_module(m)\n"
+                "def run(wrap, rc):\n"
+                "    return subprocess.run(['bash', '-c', wrap, 'bash', 'sh', '-c', f'echo hola; exit {rc}'],"
+                " input='x', capture_output=True, text=True).stdout\n"
+                "out = run(m.CMD_WRAP, 3); assert 'hola' in out and '[código 3]' in out, out\n"
+                "assert 'No se pudo' not in run(m.POWER_WRAP, 0)\n"
+                "assert 'No se pudo' not in run(m.POWER_WRAP, 255)  # la VM cortó al apagarse\n"
+                "assert 'No se pudo (código 1)' in run(m.POWER_WRAP, 1)\n")
+        self.run_py(code)
+
+
+class TestKeyWorks(Base):
+    """La prueba de la clave espera el SSH (espera de la VM o global) antes de probar, y
+    solo «Permission denied» cuenta como que la clave no entra."""
+    def check(self, ssh_rc, ssh_err="", port="True"):
+        fake = self.home / "fake/ssh"
+        fake.write_text(f"#!/bin/sh\necho '{ssh_err}' >&2\nexit {ssh_rc}\n")
+        fake.chmod(0o755)
+        code = ("import importlib.util as u, sys; s = u.spec_from_file_location('wv', sys.argv[1]); "
+                "m = u.module_from_spec(s); s.loader.exec_module(m); "
+                f"m.port_open = lambda h, p: {port}; m.time.sleep = lambda s: None; "
+                "m.VM_OPTS['WAIT']['win7ee'] = '5'; "
+                "vm = [v for v in m.load_vms() if v['name'] == 'win7ee'][0]; "
+                "print(repr(m.key_works(vm)))")
+        r = subprocess.run([sys.executable, "-c", code, str(REPO / "bin/wofi-virt.py")],
+                           env={**self.env, "WOFI_VIRT_SSH_USER": "root"},
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_works(self):
+        self.assertEqual(self.check(0), "True")
+
+    def test_denied(self):
+        self.assertEqual(self.check(255, "root@x: Permission denied (publickey,password)."), "False")
+
+    def test_reset_is_not_denied(self):
+        self.assertEqual(self.check(255, "Connection reset by 192.168.122.20 port 22"), "'down'")
+
+    def test_port_never_opens(self):
+        self.assertEqual(self.check(0, port="False"), "'down'")
+        self.assertNotIn("ssh ", self.log.read_text())  # ni lo intenta
+
+
 class TestNicIp(Base):
     """IP fija dentro de la VM, sin cargarla en el panel: se encuentra por la MAC de su
     placa de red virtual en los vecinos del bridge."""
@@ -397,7 +576,7 @@ class TestCloseOnOff(Base):
         launch = self.calls("kitty")[0]
         self.assertIn("--var wofi_virt_vm=win7ee", launch)
         self.assertIn("rc == 255", launch)  # solo queda abierta si no llegó a conectar
-        self.assertNotIn("exec zsh -i", launch)
+        self.assertNotIn("exec bash -i", launch)
 
     def test_watch_closes_when_off(self):
         self.app("--watch", "debian13")  # está apagada: cierra al toque
@@ -487,6 +666,45 @@ class TestSendKey(Base):
         self.assertIn("usuario", self.calls("notify-send")[-1])
         self.assertFalse(self.calls("kitty"))
 
+    def copy_script(self, fails):
+        """Corre el script de «Enviar clave» con un ssh-copy-id que falla las primeras veces."""
+        fake = self.home / "fake/ssh-copy-id"
+        fake.write_text(f"#!/bin/sh\nn=$(cat {self.home}/copies 2>/dev/null || echo 0)\n"
+                        f"echo $((n+1)) > {self.home}/copies\n"
+                        f"[ $n -ge {fails} ] || {{ echo 'Connection reset by peer' >&2; exit 1; }}\n")
+        fake.chmod(0o755)
+        code = ("import importlib.util as u, subprocess, sys; s = u.spec_from_file_location('wv', sys.argv[1]); "
+                "m = u.module_from_spec(s); s.loader.exec_module(m); got = []; "
+                "m.in_kitty = lambda title, *cmd, **kw: got.append(cmd); "
+                "m.send_key([v for v in m.load_vms() if v['name'] == 'debian13'][0]); "
+                "sys.exit(subprocess.run(list(got[0])).returncode)")
+        r = subprocess.run([sys.executable, "-c", code, REPO / "bin/wofi-virt.py"],
+                           env={**self.env, "WOFI_VIRT_SSH_USER": "root", "WOFI_VIRT_COPY_RETRY": "0"},
+                           capture_output=True, text=True)
+        copies = self.home / "copies"
+        self.assertTrue(copies.exists(), r.stdout + r.stderr)
+        return r, int(copies.read_text())
+
+    def test_send_key_retries_once(self):
+        r, copies = self.copy_script(fails=1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(copies, 2)
+        self.assertIn("reintento", r.stdout)
+        self.assertIn("Clave SSH instalada", self.calls("notify-send")[-1])
+
+    def test_send_key_gives_up_after_two(self):
+        r, copies = self.copy_script(fails=5)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(copies, 2)
+        self.assertFalse([c for c in self.calls("notify-send") if "Clave SSH instalada" in c])
+
+    def test_send_key_macos(self):
+        data = json.loads(json.dumps(VMS))
+        data["sonoma"].update(state="running", ip="192.168.122.30")
+        self.vms(data)
+        self.app("--do", "send-key", "sonoma", WOFI_VIRT_SSH_USER="admin")
+        self.assertIn("ssh-copy-id", self.calls("kitty")[0])
+
     def test_send_key_only_linux(self):
         self.app("--do", "send-key", "win7ee", WOFI_VIRT_SSH_USER="admin", code=1)
         self.assertIn("solo para VMs Linux", self.calls("notify-send")[-1])
@@ -534,6 +752,61 @@ cfg.set('ICON_SIZE', '40'); cfg.set('OPEN_IN', 'window'); cfg.changed()
 assert cfg.pending() == {'ICON_SIZE': '40', 'OPEN_IN': 'window'}, cfg.pending()
 cfg.apply()
 assert not cfg.pending() and wv.KITTY_TYPE == 'os-window'
+from PySide6.QtWidgets import QGroupBox as _GB, QLineEdit as _LE
+def ip_field():
+    box = [b for b in win.scroll.widget().findChildren(_GB) if b.title() == 'Red y arranque'][0]
+    return box.findChildren(_LE)[0]
+def select(name):
+    for i in range(win.list.count()):
+        win.list.setCurrentRow(i)
+        if win.current['name'] == name:
+            return
+select('win7ee')  # corre, sin IP fija: la que tiene, con (dhcp)
+assert ip_field().text() == '192.168.122.20 (dhcp)', ip_field().text()
+f = ip_field(); f.setText('192.168.122.77'); win.save_ip(win.current, f)
+assert wv.VM_OPTS['IP']['win7ee'] == '192.168.122.77'
+f = ip_field(); f.setText('192.168.8.2'); win.save_ip(win.current, f)  # de la PC: no
+assert wv.VM_OPTS['IP']['win7ee'] == '192.168.122.77' and 'no se guardó' in f.toolTip()
+f = ip_field(); f.setText('127.0.0.1'); win.save_ip(win.current, f)  # localhost: no
+assert wv.VM_OPTS['IP']['win7ee'] == '192.168.122.77'
+select('debian13'); select('win7ee')
+assert ip_field().text() == '192.168.122.77', ip_field().text()  # fija: la IP sola
+f = ip_field(); f.setText('192.168.122.20 (dhcp)'); win.save_ip(win.current, f)
+assert 'win7ee' not in wv.VM_OPTS['IP'], 'con (dhcp): vuelve a automática'
+from PySide6.QtWidgets import QLabel
+for i in range(win.list.count()):
+    win.list.setCurrentRow(i)
+    if win.current['name'] == 'debian13':
+        break
+assert [win.ssh_tabs.tabText(i) for i in range(win.ssh_tabs.count())] == ['General', 'Extras']
+assert not any(win.key_form.isRowVisible(w) for w in win.key_extra), 'sin clave: ocultas'
+win.show_key(True)
+assert win.info.text().endswith(' · ✓ entra sin contraseña'), win.info.text()
+assert all(win.key_form.isRowVisible(w) for w in win.key_extra), 'con clave: visibles'
+assert not win.key_form.isRowVisible(win.key_hint)
+assert not win.key_form.isRowVisible(win.key_box), 'con la clave andando, la fila Clave se oculta'
+win.show_key(False)
+assert '✗ pide contraseña' in win.info.text(), win.info.text()
+assert win.key_form.isRowVisible(win.key_box), 'sin la clave, la fila Clave se ve'
+assert not any(win.key_form.isRowVisible(w) for w in win.key_extra)
+win.show_key(None)
+assert win.info.text() == win.info_base
+for i in range(win.list.count()):
+    win.list.setCurrentRow(i)
+    if win.current['name'] == 'win7ee':
+        break
+assert [win.ssh_tabs.tabText(i) for i in range(win.ssh_tabs.count())] == ['General'], 'Windows: sin Extras'
+from PySide6.QtWidgets import QComboBox, QSpinBox
+for i in range(win.list.count()):
+    win.list.setCurrentRow(i)
+    if win.current['name'] == 'debian13':
+        break
+box = ssh_box()
+combo = [c for c in box.findChildren(QComboBox) if c.findData('ash') >= 0][0]
+combo.setCurrentIndex(combo.findData('ash'))
+spin = box.findChildren(QSpinBox)[0]
+assert spin.text().startswith('global'), spin.text()
+spin.setValue(25)
 about = win.tabs.widget(2)
 from PySide6.QtWidgets import QLabel
 assert any(l.text() == 'Versión ' + open(os.path.join(os.path.dirname(sys.argv[1]), '..', 'VERSION')).read().strip()
@@ -548,6 +821,60 @@ assert any(l.text() == 'Versión ' + open(os.path.join(os.path.dirname(sys.argv[
         self.assertIn("ICON_SIZE=40\n", conf)
         self.assertIn("OPEN_IN=window\n", conf)
         self.assertIn("USE_SSH.win7ee=yes\n", conf)
+        self.assertIn("SHELL.debian13=ash\n", conf)
+        self.assertIn("WAIT.debian13=25\n", conf)
+
+    def test_grows_with_many_vms(self):
+        """En una pantalla 4K falsa: con pocas VMs queda en 960 de alto; con 40 se estira
+        hasta que entran todas (sin scroll); con 80, hasta el alto de la pantalla."""
+        screens = self.home / "screens.json"
+        screens.write_text('{"screens": [{"name": "tele", "x": 0, "y": 0, "width": 3840, '
+                           '"height": 2160, "logicalDpi": 96, "logicalBaseDpi": 96, "dpr": 1}]}')
+        code = """
+import importlib.util as u, os, sys
+s = u.spec_from_file_location('wv', sys.argv[1]); wv = u.module_from_spec(s); s.loader.exec_module(wv)
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import wofi_virt_panel as P
+from PySide6.QtWidgets import QApplication
+app = QApplication([])
+def vms(n):
+    return [{'name': f'vm{i:02}', 'state': 'off', 'title': '', 'ip': '', 'os': 'linux', 'osid': ''}
+            for i in range(n)]
+def panel(n):
+    w = P.Panel(wv, vms(n), None); w.show(); w.follow_screen(); app.processEvents()
+    return w
+w = panel(7)
+assert (w.width(), w.height()) == (1200, 960) and not w.isMaximized(), w.size()
+w = panel(40)
+assert 960 < w.height() < 2160, w.height()
+assert w.list.verticalScrollBar().maximum() == 0, 'con 40 VMs la lista no tendría que tener scroll'
+w = panel(80)
+assert w.height() == 2160, w.height()
+"""
+        r = subprocess.run([sys.executable, "-c", code, str(REPO / "bin/wofi-virt.py")],
+                           env={**self.env, "QT_QPA_PLATFORM": f"offscreen:configfile={screens}"},
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_maximized_on_small_screen(self):
+        """La pantalla offscreen mide 800×800: chica, va maximizado; con un umbral menor,
+        es «grande» y vuelve a su tamaño."""
+        code = """
+import importlib.util as u, os, sys
+s = u.spec_from_file_location('wv', sys.argv[1]); wv = u.module_from_spec(s); s.loader.exec_module(wv)
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import wofi_virt_panel as P
+from PySide6.QtWidgets import QApplication
+app = QApplication([])
+win = P.Panel(wv, wv.load_vms(), None); win.show(); win.follow_screen(); app.processEvents()
+assert win.isMaximized(), 'chica: tendría que estar maximizado'
+P.SMALL_SCREEN = (100, 100); win.fit_screen(); app.processEvents()
+assert not win.isMaximized(), 'grande: tendría que volver a su tamaño'
+"""
+        r = subprocess.run([sys.executable, "-c", code, str(REPO / "bin/wofi-virt.py")],
+                           env={**self.env, "QT_QPA_PLATFORM": "offscreen"},
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,21 @@
 
 Las versiones se llaman `wv-AAAAMM-vN.N.N` (año, mes y versión).
 
+## wv-202612-v2.3.0
+
+- **El SSH nunca entra a la PC anfitriona:** el agente de la VM informa también su loopback (`lo 127.0.0.1`), y si el lease y el ARP venían vacíos, el SSH iba a `127.0.0.1`, o sea a esta PC (y con tu clave entraba directo). Ahora se descartan localhost (127.x), las link-local y cualquier IP de esta PC, se toma la primera IP de verdad de la VM, y no se conecta si la IP fija o el host del usuario SSH (`root@localhost`, el nombre de la PC…) apuntan a esta PC.
+- **El SSH espera a que la VM atienda el puerto:** antes solo esperaba si la arrancaba el propio SSH; con «virt-manager + SSH» (que la arranca antes) o si la habías iniciado un momento antes, conectaba en el acto, con sshd todavía sin levantar (y el lease de la vez anterior da la IP al instante). Ahora espera siempre, hasta la espera de la VM o la global, con aviso; si ya atiende, conecta sin demora.
+- **«Enviar clave SSH» con OpenSSH ≥ 9.8:** `PerSourcePenalties` corta un rato las conexiones de tu IP después de varios logins fallidos, y `ssh-copy-id` terminaba en `Connection reset by peer` antes de pedir la contraseña. Ahora hace hasta dos intentos, con 20 s de espera entre uno y otro (`WOFI_VIRT_COPY_RETRY`).
+- **bash en vez de zsh:** el SSH, «Enviar clave SSH» y el shell que queda si algo falla corren en `bash -i` (PATH y alias de `.bashrc`). Ya no hace falta zsh.
+- **«Red y arranque»:** la IP sale del grupo SSH y va debajo de Acciones, junto con «Iniciarla al arrancar el equipo» (antes, «Con el equipo»). El campo muestra la IP: la fija sola, o la que tiene con «(dhcp)»; una IP sin «(dhcp)» queda fija, vacía o con «(dhcp)» vuelve a automática, y no acepta localhost ni IPs de esta PC.
+- **Grupo SSH en dos pestañas:** **General** (usuario, IP fija, consola, espera) y **Extras**: mientras la clave no entra, enviarla y comprobarla; cuando entra, eso se oculta y aparecen el comando, apagar y reiniciar. El estado de la clave pasa al encabezado, junto a la IP: «✓ entra sin contraseña».
+- **Comando por SSH y apagar / reiniciar desde adentro:** con la clave andando, Extras suma un campo para correr un comando (en kitty, con la salida y el código a la vista) y los botones **Apagar (TTY)** y **Reiniciar (TTY)** (`poweroff` / `reboot` por SSH; en macOS, `shutdown -h now` / `-r now`; con `sudo` si no es root; apagar pide confirmación). Usan `BatchMode=yes`: solo con la clave. También desde la línea de comandos: `--do ssh-cmd vm 'comando'`, `--do ssh-poweroff vm`, `--do ssh-reboot vm`.
+- **Clave SSH también en macOS:** «Enviar clave SSH» y los Extras andan en VMs macOS (con el Ingreso remoto activado), no solo en Linux.
+- **Consola y espera por VM:** en el grupo SSH, un selector de consola (la de la VM, bash, sh o ash; `SHELL.<vm>`) y la espera al iniciarla para SSH (`WAIT.<vm>`; en 0, la global `BOOT_WAIT`).
+- **Panel maximizado en pantallas chicas:** se abre de 1200×960, para que se vea casi todo sin scroll, y con más VMs de las que entran en la lista se estira hasta que entren todas (tope: el alto de la pantalla; solo crece); en una de Full HD (1920×1080 lógicos, ya con la escala) o menor se abre maximizado; si lo pasás a un monitor más grande, vuelve a su tamaño.
+- **La prueba de la clave espera el SSH:** recién arrancada la VM, probaba antes de que levantara sshd y daba un falso «✗ pide contraseña» (que encima quedaba guardado). Ahora espera el puerto (la espera de la VM o la global) y recién ahí prueba; «✗ pide contraseña» es solo si el servidor rechaza la clave (`Permission denied`). Si no atiende o corta la conexión, dice «el SSH no atiende» y no lo guarda.
+- **El panel prueba la clave una vez por VM:** antes lo hacía cada vez que mostraba la VM, y cada prueba fallida sumaba penalidad. El botón ↻ la vuelve a probar, y enviar la clave borra el resultado guardado.
+
 ## wv-202612-v2.2.0
 
 - **Panel en pestañas:** **VM** (lo de antes), **Config** y **Acerca de**.

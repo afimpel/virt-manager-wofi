@@ -27,7 +27,11 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialogButton
                                QWidget)
 
 STATE = {"running": "corriendo", "paused": "pausada", "off": "apagada"}
+# En una pantalla de este tamaño o menor (lógico, ya con la escala), el panel va maximizado
+SMALL_SCREEN = (1920, 1080)
+CHROME = 130  # barra de herramientas + pestañas, antes de mostrarse (después se mide)
 REFRESH_MS = 5000
+DHCP = "(dhcp)"  # sufijo de la IP automática en el campo IP
 
 
 class Bridge(QObject):
@@ -47,11 +51,15 @@ class Panel(QMainWindow):
     def __init__(self, wv, vms, name):
         super().__init__()
         self.wv, self.vms, self.current = wv, vms, None
+        # resultado de «¿entra sin contraseña?» por VM: cada prueba que falla suma penalidad
+        # en el sshd (PerSourcePenalties de OpenSSH ≥ 9.8) y, si se repite, corta las conexiones
+        self.key_cache = {}
         self.bridge = Bridge()
         self.bridge.done.connect(lambda fn, res: fn(res))
         self.setWindowTitle("Máquinas virtuales — panel de control")
         self.setWindowIcon(QIcon(str(wv.APP_ICON)))
-        self.resize(1000, 680)
+        self.resize(1200, 960)  # se ve casi todo sin scroll
+        self.auto_max = False  # lo maximizó fit_screen (no el usuario)
 
         bar = QToolBar(movable=False)
         bar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
@@ -72,7 +80,7 @@ class Panel(QMainWindow):
         self.scroll = QScrollArea(widgetResizable=True, frameShape=QFrame.NoFrame)
         split.addWidget(self.scroll)
         split.setStretchFactor(1, 1)
-        split.setSizes([300, 700])
+        split.setSizes([320, 880])
 
         self.tabs = QTabWidget(documentMode=True)
         self.tabs.addTab(split, icon("computer", "virt-manager"), "VM")
@@ -84,6 +92,27 @@ class Panel(QMainWindow):
         self.fill_list(name)
         self.timer = QTimer(self, interval=REFRESH_MS, timeout=self.tick)
         self.timer.start()
+
+    # ---------- tamaño según la pantalla ----------
+    def follow_screen(self):
+        """En Wayland el compositor elige la pantalla al mostrarla: se decide ahí, y de
+        nuevo si la pasan a otro monitor."""
+        self.windowHandle().screenChanged.connect(lambda _s: self.fit_screen())
+        self.fit_screen()
+        self.fit_height()
+
+    def fit_screen(self):
+        screen = self.screen()
+        if screen is None:
+            return
+        size = screen.size()
+        small = size.width() <= SMALL_SCREEN[0] and size.height() <= SMALL_SCREEN[1]
+        if small and not self.isMaximized():
+            self.auto_max = True
+            self.showMaximized()
+        elif not small and self.auto_max:
+            self.auto_max = False
+            self.showNormal()
 
     # ---------- segundo plano ----------
     def bg(self, work, done):
@@ -107,6 +136,21 @@ class Panel(QMainWindow):
         if self.vms:
             self.list.setCurrentRow(row)
             self.on_select(self.list.currentItem())
+        self.fit_height()
+
+    def fit_height(self):
+        """Con muchas VMs, se estira para que entren todas en la lista (tope: el alto
+        disponible de la pantalla). Solo crece: si lo agrandaste vos, lo respeta."""
+        if self.isMaximized() or not self.list.count():
+            return
+        rows = sum(self.list.sizeHintForRow(i) for i in range(self.list.count()))
+        needed = rows + 2 * self.list.frameWidth() + 4 + (self.height() - self.list.height()
+                                                          if self.isVisible() else CHROME)
+        screen = self.screen()
+        top = screen.availableGeometry().height() if screen else needed
+        height = min(max(self.height(), needed), top)
+        if height > self.height():
+            self.resize(self.width(), height)
 
     def os_icon(self, vm):
         return self.wv.ICONS_DIR / f"os-{vm['os']}.png"
@@ -157,6 +201,7 @@ class Panel(QMainWindow):
         texts.addWidget(title)
         info = QLabel(" · ".join(p for p in (wv.OS_NAME[vm["os"]], STATE[st], vm["title"],
                                              vm["ip"]) if p))
+        self.info, self.info_base = info, info.text()  # show_key le suma «✓ entra sin…»
         info.setTextInteractionFlags(Qt.TextSelectableByMouse)
         info.setEnabled(False)  # gris, como los subtítulos de Plasma
         texts.addWidget(info)
@@ -209,6 +254,34 @@ class Panel(QMainWindow):
             grid.addWidget(btn, i // 3, i % 3)
         lay.addWidget(box)
 
+        # IP e inicio automático
+        box = QGroupBox("Red y arranque")
+        form = QFormLayout(box)
+        fixed = wv.VM_OPTS["IP"].get(vm["name"], "")
+        ip = QLineEdit(fixed or (f"{vm['ip']} {DHCP}" if vm.get("ip") else ""))
+        ip.setPlaceholderText("automática (DHCP, ARP, agente o la placa de red virtual)")
+        ip.setToolTip("Fija: escribí la IP sola (libvirt no la ve en el DHCP). "
+                      f"Vacía o con «{DHCP}»: automática.")
+        ip.setClearButtonEnabled(True)
+        ip.editingFinished.connect(lambda: self.save_ip(vm, ip))
+        row = QHBoxLayout()
+        row.addWidget(ip, 1)
+        find = QPushButton(icon("edit-find", "system-search"), "Buscar en la red")
+        find.setToolTip("Busca la MAC de su placa de red virtual en la red del bridge")
+        found = QLabel("")
+        find.clicked.connect(lambda: self.find_ip(vm, found))
+        find.setEnabled(st == "running")
+        row.addWidget(find)
+        form.addRow("IP:", row)
+        form.addRow("", found)
+        form.setRowVisible(found, False)  # hasta que se busque
+        self.ip_form = form
+        auto = QCheckBox("Iniciarla al arrancar el equipo")
+        auto.setChecked(wv.autostart_on(vm))
+        auto.toggled.connect(lambda on: self.do("autostart", vm, "on" if on else "off"))
+        form.addRow("Arranque:", auto)
+        lay.addWidget(box)
+
         # Qué abre un clic en el menú
         box = QGroupBox("Al abrirla (desde el menú o desde acá)")
         v = QVBoxLayout(box)
@@ -248,45 +321,103 @@ class Panel(QMainWindow):
             wv.save_vm_option("USE_SSH", vm["name"], "" if on == default else ("yes" if on else "no"))
             QTimer.singleShot(0, lambda: self.show_vm(vm))  # botones y checkbox de SSH
         box.toggled.connect(toggle_ssh)
-        form = QFormLayout(box)
+        box_lay = QVBoxLayout(box)
+        ssh_tabs = QTabWidget()
+        box_lay.addWidget(ssh_tabs)
+        general = QWidget()
+        form = QFormLayout(general)
+        ssh_tabs.addTab(general, "General")
+        self.ssh_tabs = ssh_tabs
         user = QLineEdit(wv.SSH_VM.get(vm["name"], ""))
         user.setPlaceholderText(wv.CONF["SSH_USER"] or "usuario, usuario@host u opciones (-p 2222)")
         user.setClearButtonEnabled(True)
         user.textChanged.connect(lambda t: wv.save_vm_option("SSH", vm["name"], t.strip()))
         form.addRow("Usuario:", user)
-        ip = QLineEdit(wv.VM_OPTS["IP"].get(vm["name"], ""))
-        ip.setPlaceholderText("automática (DHCP, ARP, agente o la placa de red virtual)")
-        ip.setToolTip("Si la VM tiene IP fija, ponela: libvirt no la ve en el DHCP")
-        ip.setClearButtonEnabled(True)
-        ip.textChanged.connect(lambda t: wv.save_vm_option("IP", vm["name"], t.strip()))
-        ip.editingFinished.connect(self.reload)
-        row = QHBoxLayout()
-        row.addWidget(ip, 1)
-        find = QPushButton(icon("edit-find", "system-search"), "Buscar en la red")
-        find.setToolTip("Busca la MAC de su placa de red virtual en la red del bridge")
-        found = QLabel("")
-        find.clicked.connect(lambda: self.find_ip(vm, found))
-        find.setEnabled(st == "running")
-        row.addWidget(find)
-        form.addRow("IP fija:", row)
-        form.addRow("", found)
-        form.setRowVisible(found, False)  # hasta que se busque
-        self.ip_form = form
-        if vm["os"] == "linux":
-            row = QHBoxLayout()
+
+        shell = QComboBox()
+        shell.addItem("Predeterminada (la de la VM)", "")
+        for s in wv.SHELLS:
+            shell.addItem(s, s)
+        shell.setCurrentIndex(max(0, shell.findData(wv.VM_OPTS["SHELL"].get(vm["name"], ""))))
+        shell.setToolTip("Con qué consola entra el SSH (ssh -t … 'exec <consola> -l')")
+        shell.currentIndexChanged.connect(
+            lambda _i: wv.save_vm_option("SHELL", vm["name"], shell.currentData()))
+        form.addRow("Consola:", shell)
+
+        wait = QSpinBox(minimum=0, maximum=600, suffix=" s")
+        wait.setSpecialValueText(f"global ({wv.BOOT_WAIT:g} s)")  # 0: usa BOOT_WAIT
+        try:
+            wait.setValue(int(float(wv.VM_OPTS["WAIT"].get(vm["name"], "0"))))
+        except ValueError:
+            wait.setValue(0)
+        wait.setToolTip("Al iniciarla para SSH, cuánto espera a que tenga IP y atienda el "
+                        "puerto. En 0, el de la pestaña Config.")
+        wait.valueChanged.connect(
+            lambda v: wv.save_vm_option("WAIT", vm["name"], str(v) if v else ""))
+        form.addRow("Espera al iniciar:", wait)
+        if vm["os"] in wv.KEY_OS:
+            extras = QWidget()
+            form = QFormLayout(extras)  # de acá en más, las filas van a la pestaña Extras
+            ssh_tabs.addTab(extras, "Extras")
+            key_box = QWidget()
+            row = QHBoxLayout(key_box)
+            row.setContentsMargins(0, 0, 0, 0)
             key = QPushButton(icon("document-encrypt", "dialog-password"), "Enviar clave SSH")
             key.setToolTip(f"ssh-copy-id con {wv.ssh_key()}: pide la contraseña una vez")
             key.clicked.connect(lambda: self.do("send-key", vm))
-            check = QPushButton(icon("view-refresh"), "")
-            check.setToolTip("Comprobar si entra sin contraseña")
-            status = QLabel("comprobando…" if st == "running" else "— la VM está apagada")
-            check.clicked.connect(lambda: self.check_key(vm, status))
+            check = QPushButton(icon("view-refresh"), "Comprobar")
+            check.setToolTip("Comprobar si entra sin contraseña (el resultado va arriba)")
+            check.setEnabled(st == "running")
+            check.clicked.connect(lambda: self.check_key(vm, force=True))
             row.addWidget(key)
             row.addWidget(check)
-            row.addWidget(status, 1)
-            form.addRow("Clave:", row)
+            row.addStretch(1)
+            form.addRow("Clave:", key_box)
+
+            # con la clave andando: un comando cualquiera y apagar / reiniciar desde adentro
+            cmd_box = QWidget()
+            cmd_row = QHBoxLayout(cmd_box)
+            cmd_row.setContentsMargins(0, 0, 0, 0)
+            cmd = QLineEdit()
+            cmd.setClearButtonEnabled(True)
+            cmd.setPlaceholderText("p. ej. uptime, df -h, apk upgrade…")
+            send = QPushButton(icon("system-run", "utilities-terminal"), "Enviar")
+            send.setToolTip("Lo corre por SSH en una pestaña de kitty; la salida queda a la vista")
+
+            def run_cmd():
+                if cmd.text().strip():
+                    self.do("ssh-cmd", vm, cmd.text().strip())
+            send.clicked.connect(run_cmd)
+            cmd.returnPressed.connect(run_cmd)
+            cmd_row.addWidget(cmd, 1)
+            cmd_row.addWidget(send)
+            form.addRow("Comando:", cmd_box)
+
+            power_box = QWidget()
+            power_row = QHBoxLayout(power_box)
+            power_row.setContentsMargins(0, 0, 0, 0)
+            off = QPushButton(icon("system-shutdown"), "Apagar (TTY)")
+            off.setToolTip(f"{wv.power_command(vm, 'poweroff')} por SSH, desde adentro de la VM")
+            off.clicked.connect(lambda: self.confirm(
+                f"¿Apagar {vm['name']} desde adentro?",
+                f"Corre «{wv.power_command(vm, 'poweroff')}» por SSH.", "Apagar",
+                lambda: self.do("ssh-poweroff", vm)))
+            boot = QPushButton(icon("system-reboot"), "Reiniciar (TTY)")
+            boot.setToolTip(f"{wv.power_command(vm, 'reboot')} por SSH, desde adentro de la VM")
+            boot.clicked.connect(lambda: self.do("ssh-reboot", vm))
+            power_row.addWidget(off)
+            power_row.addWidget(boot)
+            power_row.addStretch(1)
+            form.addRow("Por SSH:", power_box)
+            hint = dim("El comando y apagar / reiniciar por SSH aparecen cuando la clave "
+                       "entra sin contraseña (lo dice arriba, junto a la IP).")
+            form.addRow(hint)
+            self.key_form, self.key_extra, self.key_hint = form, (cmd_box, power_box), hint
+            self.key_box = key_box  # Enviar clave y Comprobar: se ocultan cuando ya entra
+            for w in self.key_extra:
+                form.setRowVisible(w, False)  # hasta que la clave dé ✓
             if st == "running" and use_ssh:
-                self.check_key(vm, status)
+                self.check_key(vm)
         lay.addWidget(box)
 
         # Snapshots
@@ -323,14 +454,6 @@ class Panel(QMainWindow):
         form.addRow("Nuevo:", row)
         lay.addWidget(box)
 
-        # Inicio automático
-        box = QGroupBox("Con el equipo")
-        v = QVBoxLayout(box)
-        auto = QCheckBox("Iniciarla al arrancar el equipo")
-        auto.setChecked(wv.autostart_on(vm))
-        auto.toggled.connect(lambda on: self.do("autostart", vm, "on" if on else "off"))
-        v.addWidget(auto)
-        lay.addWidget(box)
 
         lay.addStretch(1)
         self.scroll.setWidget(page)
@@ -338,10 +461,26 @@ class Panel(QMainWindow):
     # ---------- acciones ----------
     def do(self, action, vm, *args):
         """La corre wofi-virt --do en segundo plano; al rato, actualiza la lista."""
+        if action == "send-key":  # que la próxima vez lo vuelva a probar
+            self.key_cache = {k: v for k, v in self.key_cache.items() if k[0] != vm["name"]}
         subprocess.Popen([sys.executable, sys.argv[0], "--do", action, vm["name"], *args],
                          start_new_session=True, stdin=subprocess.DEVNULL)
         for ms in (2000, 6000):
             QTimer.singleShot(ms, self.reload)
+
+    def save_ip(self, vm, field):
+        """IP sola: fija. Vacía o con «(dhcp)»: automática. Inválida o de esta PC: no."""
+        text = field.text().strip()
+        current = self.wv.VM_OPTS["IP"].get(vm["name"], "")
+        value = "" if not text or text.endswith(DHCP) else text
+        if value and not self.wv.vm_ip_ok(value):
+            field.setStyleSheet("color: #da4453")  # rojo de Plasma
+            field.setToolTip(f"«{value}» no es una IPv4 de una VM (o es de esta PC): no se guardó")
+            return
+        field.setStyleSheet("")
+        if value != current:
+            self.wv.save_vm_option("IP", vm["name"], value)
+            self.reload()
 
     def find_ip(self, vm, label):
         self.ip_form.setRowVisible(label, True)
@@ -356,21 +495,38 @@ class Panel(QMainWindow):
                 pass
         self.bg(lambda: (self.wv.nic_ip(vm["name"], scan=True), self.wv.vm_nics(vm["name"])), done)
 
-    def check_key(self, vm, label):
-        label.setText("comprobando…")
+    def check_key(self, vm, force=False):
+        cache_key = (vm["name"], vm.get("ip"), self.wv.SSH_VM.get(vm["name"], ""),
+                     self.wv.CONF["SSH_USER"])
+        if not force and cache_key in self.key_cache:
+            self.show_key(self.key_cache[cache_key])
+            return
+        self.show_key(f"comprobando la clave (espera el SSH hasta {self.wv.boot_wait(vm):g} s)…")
 
         def done(ok):
-            try:
-                label.text()
-            except RuntimeError:  # ya se eligió otra VM y la etiqueta no existe
-                return
-            if ok is None:
-                label.setText("— poné el usuario (y la VM tiene que tener IP)")
-            elif ok:
-                label.setText("✓ entra sin contraseña")
-            else:
-                label.setText("✗ pide contraseña: enviá la clave")
+            if ok in (True, False):  # «no atiende» no se guarda: la próxima vez, de nuevo
+                self.key_cache[cache_key] = ok
+            if self.current and self.current["name"] == vm["name"]:  # sigue elegida
+                self.show_key(ok)
         self.bg(lambda: self.wv.key_works(vm), done)
+
+    def show_key(self, ok):
+        """El estado de la clave, al final de la línea gris del encabezado; con ✓, muestra
+        el comando y apagar / reiniciar en la pestaña Extras."""
+        if isinstance(ok, str) and ok != "down":
+            text = ok  # «comprobando…»
+        else:
+            text = {True: "✓ entra sin contraseña",
+                    False: "✗ pide contraseña: enviá la clave (Extras)",
+                    "down": "el SSH no atiende: probá de nuevo con Comprobar (Extras)"}.get(ok, "")
+        try:
+            self.info.setText(" · ".join(p for p in (self.info_base, text) if p))
+            for w in self.key_extra:
+                self.key_form.setRowVisible(w, ok is True)
+            self.key_form.setRowVisible(self.key_hint, ok is not True)
+            self.key_form.setRowVisible(self.key_box, ok is not True)  # ya entra
+        except (RuntimeError, AttributeError):  # ya se eligió otra VM
+            return
 
     def confirm(self, question, detail, yes, then):
         box = QMessageBox(QMessageBox.Warning, "Confirmar", question, parent=self)
@@ -659,6 +815,7 @@ def run(wv, vms, name=None):
     app.setDesktopFileName("wofi-virt")  # ícono y agrupación en la barra de tareas
     win = Panel(wv, vms, name)
     win.show()
+    win.follow_screen()
     app.exec()
 
 

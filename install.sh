@@ -138,7 +138,7 @@ case "${1:-}" in
   *) sed -n '2,5s/^# \{0,1\}//p' "$0"; exit 1 ;;
 esac
 
-need python3 wofi virsh virt-manager kitty zsh ssh notify-send gdbus
+need python3 wofi virsh virt-manager kitty bash ssh notify-send gdbus
 
 link "$REPO/bin/wofi-virt.py" "$BIN"
 mkdir -p "$APPS" "$(dirname "$CONFIG")"

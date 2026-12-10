@@ -3,15 +3,15 @@
 
   wofi-virt               menú: las VMs con el ícono de su sistema; al elegir una, la
                           inicia si está apagada (o la reanuda) y abre lo que tenga
-                          marcado en el panel (consola al frente o minimizada, SSH)
-  wofi-virt --panel [vm]  panel de control (ventana GTK): acciones, qué abrir por
-                          defecto, usuario y clave SSH, snapshots, inicio automático
-  wofi-virt --console vm  la inicia si hace falta y abre su consola
-  wofi-virt --ssh vm      SSH en kitty; si está apagada, la inicia y espera la IP
+                          marcado en el panel (virt-manager al frente o minimizado, SSH)
+  wofi-virt --panel [vm]  panel de control (ventana Qt): pestañas VM, Config y Acerca de
+  wofi-virt --console vm  la inicia si hace falta y la abre en virt-manager
+  wofi-virt --ssh vm      SSH en kitty; si está apagada, la inicia y espera el SSH
   wofi-virt --open vm     lo mismo que elegirla en el menú
   wofi-virt --do acción vm [arg]
-                          una acción del panel (ver ACTIONS); la usa el panel GTK
-  wofi-virt --watch vm    espera a que la VM se apague y cierra su consola y su SSH
+                          una acción del panel (ver ACTIONS); p. ej. ssh-cmd vm 'uptime',
+                          ssh-poweroff vm, ssh-reboot vm, snapshot-create vm
+  wofi-virt --watch vm    espera a que la VM se apague y cierra su virt-manager y su SSH
                           (lo lanza solo al abrirlas, salvo CLOSE.<vm>=no)
   wofi-virt --list        imprime la lista, sin wofi
 
@@ -49,7 +49,7 @@ DEFAULTS = {"URI": "qemu:///system", "ICONS": "img", "ICON_SIZE": "28",
             "KITTY_SOCKET": "unix:/tmp/mykitty", "OPEN_IN": "tab", "SSH_USER": "",
             "SSH_OPTS": "-o StrictHostKeyChecking=accept-new", "SSH_KEY": "",
             "BOOT_WAIT": "90"}
-PER_VM = ("SSH", "OPEN", "IP", "CLOSE", "USE_SSH")  # líneas SSH.<vm>=…, OPEN.<vm>=…, etc. del config
+PER_VM = ("SSH", "OPEN", "IP", "CLOSE", "USE_SSH", "SHELL", "WAIT")  # líneas SSH.<vm>=…, OPEN.<vm>=…, etc. del config
 
 
 def read_config():
@@ -215,10 +215,45 @@ def ip_of(name, scan=False):
     if fixed:
         return fixed
     for source in ("lease", "arp", "agent"):
-        m = re.search(r"ipv4\s+([\d.]+)/", virsh("domifaddr", name, "--source", source).stdout)
-        if m:
-            return m.group(1)
-    return nic_ip(name, scan)
+        out = virsh("domifaddr", name, "--source", source).stdout
+        # el agente informa también la loopback de la VM (lo 127.0.0.1): conectarse ahí
+        # es entrar a esta PC, así que se toma la primera IP que sea de verdad de la VM
+        for ip in re.findall(r"ipv4\s+([\d.]+)/", out):
+            if vm_ip_ok(ip):
+                return ip
+    ip = nic_ip(name, scan)
+    return ip if ip and vm_ip_ok(ip) else None
+
+
+def host_ips():
+    """Las IPv4 de esta PC (la anfitriona), en todas sus interfaces."""
+    out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True,
+                         text=True).stdout
+    return set(re.findall(r"\binet\s+([\d.]+)/", out))
+
+
+def is_this_pc(host):
+    """True si el host es localhost o esta PC (por nombre o por IP)."""
+    name = host.strip("[]").lower()
+    if name in ("localhost", "localhost.localdomain", "ip6-localhost",
+                socket.gethostname().lower(), socket.getfqdn().lower()):
+        return True
+    try:
+        ip = socket.gethostbyname(name)
+    except OSError:  # alias de ~/.ssh/config que no resuelve: no se puede saber, se deja
+        return False
+    return not vm_ip_ok(ip)
+
+
+def vm_ip_ok(ip):
+    """False si la IP no puede ser de la VM: loopback, link-local, inválida o de esta PC."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if addr.is_loopback or addr.is_link_local or addr.is_unspecified:
+        return False
+    return ip not in host_ips()
 
 
 def vm_nics(name):
@@ -602,31 +637,57 @@ def console(vm):
     power_on(vm, show=True)
 
 
+SHELLS = ("bash", "sh", "ash")  # consola del SSH en la VM (SHELL.<vm>); vacío: la de la VM
+
+
+def boot_wait(vm):
+    """WAIT.<vm> en segundos; si no está (o no es un número), el global BOOT_WAIT."""
+    try:
+        return float(VM_OPTS["WAIT"][vm["name"]])
+    except (KeyError, ValueError):
+        return BOOT_WAIT
+
+
 def wait_ip(vm):
     ip = ip_of(vm["name"], scan=True)
     if ip:
         return ip
     notify(f"Esperando la IP de {vm['name']}…")
-    deadline = time.time() + BOOT_WAIT
+    wait = boot_wait(vm)
+    deadline = time.time() + wait
     while time.time() < deadline:
         time.sleep(2)
         ip = ip_of(vm["name"], scan=True)
         if ip:
             return ip
-    die(f"{vm['name']} no tiene IP después de {BOOT_WAIT:g} s: no está en el DHCP de "
+    die(f"{vm['name']} no tiene IP después de {wait:g} s: no está en el DHCP de "
         "libvirt ni su placa de red virtual responde en la red. Si tiene IP fija en otra "
         "red, ponela en el panel.")
 
 
-def wait_port(host, port):
-    """Recién arrancada, la IP llega antes que sshd: espera a que atienda el puerto."""
-    deadline = time.time() + BOOT_WAIT
+def port_open(host, port):
+    try:
+        socket.create_connection((host, port), timeout=2).close()
+        return True
+    except OSError:
+        return False
+
+
+def wait_port(vm, host, port, quiet=False):
+    """Recién arrancada, la IP llega antes que sshd (y el lease de la vez anterior está
+    al instante): espera a que atienda el puerto. Si ya atiende, no demora nada."""
+    if port_open(host, port):
+        return True
+    wait = boot_wait(vm)
+    if not quiet:
+        notify(f"Esperando el SSH de {vm['name']} (hasta {wait:g} s)…")
+    deadline = time.time() + wait
     while time.time() < deadline:
-        try:
-            socket.create_connection((host, port), timeout=2).close()
-            return
-        except OSError:
-            time.sleep(2)
+        time.sleep(2)
+        if port_open(host, port):
+            time.sleep(1)  # que sshd termine de arrancar
+            return True
+    return False  # se intenta igual: si no conecta, ssh muestra el error
 
 
 def kitty(*args):
@@ -639,14 +700,25 @@ def kitty(*args):
 # queda el error a la vista hasta una tecla.
 SSH_WRAP = ('s=$SECONDS; "$@"; rc=$?; '
             'if (( rc == 255 && SECONDS - s < 5 )); then '
-            'print -P "\\n%F{red}ssh no pudo conectar (código $rc)%f"; '
-            'read -sk1 "?Tecla para cerrar…"; fi')
+            'printf "\\n\\e[31mssh no pudo conectar (código %s)\\e[0m\\n" "$rc"; '
+            'read -rsn1 -p "Tecla para cerrar…"; fi')
 
 
-def in_kitty(title, *cmd, vm=None, close_always=False):
-    # zsh interactivo para tener el PATH y los alias de .zshrc. Si el comando falla,
+# Comando por SSH: la salida queda a la vista, con el código, hasta una tecla.
+CMD_WRAP = ('"$@"; rc=$?; printf "\\n\\e[2m[código %s]\\e[0m " "$rc"; '
+            'read -rsn1 -p "Tecla para cerrar…"')
+# poweroff / reboot por SSH: si sale bien (0, o 255 porque la VM cortó la conexión al
+# apagarse) se cierra; si no (sudo que no anduvo, por ejemplo), queda el error a la vista.
+POWER_WRAP = ('"$@"; rc=$?; if (( rc != 0 && rc != 255 )); then '
+              'printf "\\n\\e[31mNo se pudo (código %s)\\e[0m\\n" "$rc"; '
+              'read -rsn1 -p "Tecla para cerrar…"; fi')
+
+
+def in_kitty(title, *cmd, vm=None, close_always=False, wrap=None):
+    # bash interactivo para tener el PATH y los alias de .bashrc. Si el comando falla,
     # queda el shell abierto con el error a la vista; si sale bien, se cierra.
-    cmd = ["zsh", "-ic", SSH_WRAP if close_always else '"$@" || exec zsh -i', "zsh", *cmd]
+    script = wrap or (SSH_WRAP if close_always else '"$@" || exec bash -i')
+    cmd = ["bash", "-ic", script, "bash", *cmd]
     mark = ["--var", f"wofi_virt_vm={vm}"] if vm else []  # para cerrarla al apagarse
     if kitty("launch", f"--type={KITTY_TYPE}", "--tab-title", title, *mark, *cmd).returncode:
         detached("kitty", "--start-as=maximized", "--listen-on", KITTY_SOCKET, *cmd)
@@ -658,18 +730,26 @@ def ssh_target(vm):
     first, extra = (custom[0], custom[1:]) if custom else (CONF["SSH_USER"], [])
     user, at, host = first.rpartition("@") if "@" in first else (first, "", "")
     if host:  # host propio (alias de ~/.ssh/config, DNS…): no hace falta la IP
+        if is_this_pc(host):
+            die(f"El SSH de {vm['name']} apunta a esta PC ({host}): no me conecto. "
+                "Revisá el usuario SSH en el panel.")
         return first, extra, None
     ip = wait_ip(vm)
+    if not vm_ip_ok(ip):  # p. ej. una IP fija mal puesta: no entrar a la PC anfitriona
+        die(f"La IP de {vm['name']} ({ip}) es de esta PC o no es de una VM: no me conecto. "
+            "Revisá la IP fija en el panel.")
     return (f"{user}@{ip}" if user else ip), extra, ip
 
 
 def ssh_ready(vm):
     """Deja la VM corriendo con sshd atendiendo. Devuelve (destino, opciones de ssh)."""
-    booted = power_on(vm)
+    power_on(vm)
     dest, extra, ip = ssh_target(vm)
-    if booted and ip and BOOT_WAIT > 0:
+    # siempre, no solo si la arrancó recién este SSH: «virt-manager + SSH» la inicia antes,
+    # o la iniciaste un momento antes desde el panel
+    if ip and boot_wait(vm) > 0:
         port = extra[extra.index("-p") + 1] if "-p" in extra[:-1] else "22"
-        wait_port(ip, int(port))
+        wait_port(vm, ip, int(port))
     return dest, [*shlex.split(CONF["SSH_OPTS"]), *extra]
 
 
@@ -681,8 +761,51 @@ def need_ssh(vm):
 def ssh(vm):
     need_ssh(vm)
     dest, opts = ssh_ready(vm)
-    in_kitty(f"ssh {vm['name']}", "ssh", *opts, dest, vm=vm["name"], close_always=True)
+    shell = VM_OPTS["SHELL"].get(vm["name"], "")
+    # con una consola elegida: -t para tener terminal y esa consola como login shell
+    remote = ["-t", dest, f"exec {shell} -l"] if shell in SHELLS else [dest]
+    in_kitty(f"ssh {vm['name']}", "ssh", *opts, *remote, vm=vm["name"], close_always=True)
     start_watch(vm["name"])
+
+
+def ssh_command(vm, command, title, wrap=CMD_WRAP):
+    """Un comando en la VM por SSH, en una pestaña de kitty (-t: para sudo y lo que pida
+    terminal). Solo con la clave (BatchMode): nunca queda pidiendo la contraseña del SSH."""
+    need_ssh(vm)
+    if vm["state"] != "running":
+        die(f"{vm['name']} no está corriendo")
+    if not command.strip():
+        die("El comando está vacío")
+    dest, opts = ssh_ready(vm)
+    in_kitty(f"{title} {vm['name']}", "ssh", *opts, "-o", "BatchMode=yes", "-t", dest, command,
+             vm=vm["name"], wrap=wrap)
+
+
+KEY_OS = ("linux", "macos")  # donde anda ssh-copy-id (macOS: Ingreso remoto activado)
+# macOS no tiene poweroff: shutdown -h / -r
+POWER_CMD = {"macos": {"poweroff": "shutdown -h now", "reboot": "shutdown -r now"}}
+
+
+def power_command(vm, what):
+    """El comando para apagar / reiniciar desde adentro, según el sistema; sudo si no es root."""
+    command = POWER_CMD.get(vm["os"], {}).get(what, what)
+    return command if ssh_user(vm) == "root" else f"sudo {command}"
+
+
+def ssh_power(what):
+    """poweroff / reboot desde adentro (por la TTY del SSH)."""
+    def run(vm, *_):
+        ssh_command(vm, power_command(vm, what), what, wrap=POWER_WRAP)
+    return run
+
+
+def ssh_user(vm):
+    """El usuario con el que entra el SSH (para saber si hace falta sudo). Sin usuario
+    configurado, ssh usa el de ~/.ssh/config o el tuyo: se toma el tuyo."""
+    custom = shlex.split(SSH_VM.get(vm["name"], ""))
+    first = custom[0] if custom else CONF["SSH_USER"]
+    user = first.rpartition("@")[0] if "@" in first else first
+    return user or os.environ.get("USER", "")
 
 
 def ssh_key():
@@ -695,11 +818,17 @@ def ssh_key():
     return HOME / ".ssh/id_ed25519.pub"  # no existe: send_key la crea
 
 
+COPY_RETRY = int(os.environ.get("WOFI_VIRT_COPY_RETRY", "20"))
+RETRY_MSG = (f"No se pudo; reintento en {COPY_RETRY} s (el sshd corta un rato las conexiones "
+             "después de varios logins fallidos)…")
+
+
 def send_key(vm):
     """ssh-copy-id en kitty: pide la contraseña una vez y después el SSH entra directo.
     Si no tenés clave, primero la crea (ssh-keygen te pregunta la frase)."""
-    if vm["os"] != "linux":
-        die(f"Enviar la clave SSH es solo para VMs Linux ({vm['name']} es {OS_NAME[vm['os']]})")
+    if vm["os"] not in KEY_OS:
+        die(f"Enviar la clave SSH es solo para VMs Linux y macOS ({vm['name']} es "
+            f"{OS_NAME[vm['os']]})")
     need_ssh(vm)
     dest, opts = ssh_ready(vm)
     if "@" not in dest:
@@ -708,30 +837,48 @@ def send_key(vm):
     steps = []
     if not key.exists():
         steps.append(shlex.join(["ssh-keygen", "-t", "ed25519", "-f", str(key.with_suffix(""))]))
-    steps.append(shlex.join(["ssh-copy-id", "-i", str(key), *opts, dest]))
+    # Dos intentos: OpenSSH ≥ 9.8 (PerSourcePenalties) corta un rato las conexiones de una IP
+    # después de varios logins fallidos (la prueba de ssh-copy-id, los chequeos del panel), y
+    # la que pide la contraseña llega con «Connection reset». Pasados unos segundos, entra.
+    copy = shlex.join(["ssh-copy-id", "-i", str(key), *opts, dest])
+    steps.append(f"ok=0; for i in 1 2; do if {copy}; then ok=1; break; fi; "
+                 f"[ $i = 1 ] && {{ echo; echo {shlex.quote(RETRY_MSG)}; sleep {COPY_RETRY}; }}; "
+                 "done; [ $ok = 1 ]")
     steps.append(shlex.join(["notify-send", "Máquinas virtuales", "--app-name=wofi-app",
                              f"--icon={APP_ICON}",
                              f"Clave SSH instalada en {vm['name']}: ya entra sin contraseña"]))
-    in_kitty(f"clave ssh {vm['name']}", "zsh", "-c", " && ".join(steps))
+    in_kitty(f"clave ssh {vm['name']}", "bash", "-c", " && ".join(steps))
 
 
 def key_works(vm):
-    """True si el SSH entra sin contraseña; None si no se puede saber (apagada, sin IP)."""
+    """¿El SSH entra sin contraseña? True / False; "down" si el SSH no atiende (después de
+    la espera de la VM o la global, o se cortó: sshd arrancando, penalidades de OpenSSH);
+    None si no se puede saber (apagada, sin usuario, sin IP o apunta a esta PC).
+    Primero espera el puerto: recién arrancada, probar antes daría un falso «pide
+    contraseña»."""
     if vm["state"] != "running":
         return None
     custom = shlex.split(SSH_VM.get(vm["name"], ""))
     first, extra = (custom[0], custom[1:]) if custom else (CONF["SSH_USER"], [])
     if "@" in first and first.rpartition("@")[2]:
-        dest = first
+        dest, host = first, first.rpartition("@")[2]
+        if is_this_pc(host):
+            return None
     else:
         ip = vm.get("ip") or ip_of(vm["name"], scan=True)
-        if not ip or not first:
+        if not ip or not first or not vm_ip_ok(ip):
             return None
-        dest = f"{first}@{ip}"
+        dest, host = f"{first}@{ip}", ip
+    port = extra[extra.index("-p") + 1] if "-p" in extra[:-1] else "22"
+    if not wait_port(vm, host, int(port), quiet=True):
+        return "down"
     r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
                         *shlex.split(CONF["SSH_OPTS"]), *extra, dest, "true"],
-                       capture_output=True, stdin=subprocess.DEVNULL)
-    return r.returncode == 0
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode == 0:
+        return True
+    # solo «Permission denied» es que la clave no entra; lo demás es que no se pudo probar
+    return False if "Permission denied" in r.stderr else "down"
 
 
 def copy_ip(vm):
@@ -814,6 +961,9 @@ ACTIONS = {
     "start-min": lambda vm, *_: power_on(vm),
     "ssh": lambda vm, *_: ssh(vm),
     "send-key": lambda vm, *_: send_key(vm),
+    "ssh-cmd": lambda vm, command="", *_: ssh_command(vm, command, "comando"),
+    "ssh-poweroff": ssh_power("poweroff"),
+    "ssh-reboot": ssh_power("reboot"),
     "copy-ip": lambda vm, *_: copy_ip(vm),
     "shutdown": simple("shutdown", "Apagándose", "apagar"),
     "reboot": simple("reboot", "Reiniciándose", "reiniciar"),

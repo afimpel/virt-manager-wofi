@@ -22,17 +22,21 @@ Tus máquinas virtuales de [libvirt](https://libvirt.org) a un atajo de teclado 
 - **Se reconoce de un vistazo:** pingüino para Linux, ventana para Windows, manzana para macOS y un monitor para el resto (BSD, etc.). Lo saca del id de libosinfo que guarda virt-manager y, si no hay, del nombre de la VM.
 - **Se cierra sola:** al terminar el SSH se cierra su pestaña (si no llegó a conectar, queda el error hasta una tecla), y al apagarse la VM se cierran su consola y su SSH, y también virt-manager si no le queda otra ventana abierta (otra consola, la principal). Lo hace un vigilante liviano, uno por VM, que queda al abrirlas (`wofi-virt --watch vm`).
 - **Estado a la vista:** `●` corriendo (con su IP), `‖` pausada, nada si está apagada. Las que corren van primero.
-- **Panel de control** (`⚙  Panel de control` o `wofi-virt --panel [vm]`): una ventana Qt con el estilo, los colores y los íconos de KDE Plasma, con tres pestañas: **VM**, **Config** y **Acerca de**. En **VM**, a la izquierda las VMs y, para la elegida:
+- **Panel de control** (`⚙  Panel de control` o `wofi-virt --panel [vm]`): una ventana Qt con el estilo, los colores y los íconos de KDE Plasma, con tres pestañas: **VM**, **Config** y **Acerca de**. Se abre de 1200×960, para que se vea casi todo sin scroll, y si tenés más VMs de las que entran en la lista, se estira hasta que entren todas (como mucho, el alto de la pantalla); en una pantalla de Full HD (1920×1080 lógicos) o menor, maximizado, y si lo pasás a un monitor más grande vuelve a su tamaño. En **VM**, a la izquierda las VMs y, para la elegida:
   - **Abrir:** el botón de arriba, o doble clic (o Enter) en la lista, la abre igual que desde el menú.
   - **Acciones** según el estado: iniciar (con virt-manager al frente o minimizado), abrir en virt-manager, SSH, copiar la IP, apagar (ACPI), reiniciar, pausar / reanudar, forzar el apagado (con confirmación) y detalles en virt-manager.
+  - **Red y arranque:** la IP (fija: la IP sola; si no, la que tiene ahora con «(dhcp)»; si escribís una IP sin «(dhcp)», queda fija, y si lo vaciás, vuelve a automática; no acepta localhost ni IPs de esta PC), «Buscar en la red» (la encuentra por la MAC de su placa de red virtual) y si se inicia al arrancar el equipo.
   - **Al abrirla:** checkboxes para elegir qué se abre por defecto: virt-manager al frente (si no, minimizado) y el SSH en [kitty](https://sw.kovidgoyal.net/kitty/). Y si, al apagarse la VM, se cierran su consola y su pestaña de SSH (por defecto, sí).
-  - **SSH:** un grupo que se activa o desactiva por VM (por defecto activado, salvo en Windows; desactivado, esa VM no ofrece SSH en ningún lado). Adentro, el usuario y la IP fija de esa VM (si la tiene; «Buscar en la red» la encuentra por la MAC de su placa) y, en las Linux, **Enviar clave SSH**: corre `ssh-copy-id` en kitty (pide la contraseña una vez; si no tenés clave, primero la crea) y desde ahí el SSH entra directo. El panel muestra si ya entra sin contraseña.
+  - **SSH:** un grupo que se activa o desactiva por VM (por defecto activado, salvo en Windows; desactivado, esa VM no ofrece SSH en ningún lado), con dos pestañas. **General:** el usuario, la consola con la que entra (la de la VM, bash, sh o ash) y la espera al iniciarla (si no, la global). **Extras** (Linux y macOS): **Enviar clave SSH** (corre `ssh-copy-id` en kitty: pide la contraseña una vez; si no tenés clave, primero la crea; en macOS hace falta el Ingreso remoto activado) y **Comprobar**, que se ven mientras la clave no entra; con la clave andando, en su lugar, **Comando** (corre lo que escribas por SSH en kitty y deja la salida a la vista) y **Apagar (TTY)** / **Reiniciar (TTY)** (`poweroff` / `reboot` desde adentro, `shutdown -h` / `-r` en macOS, con `sudo` si el usuario no es root). Solo con la clave: nunca quedan pidiendo la contraseña del SSH. Si la clave entra, el encabezado lo dice junto a la IP: «✓ entra sin contraseña».
   - **Snapshots:** crear, volver a uno y borrar (con confirmación).
-  - **Inicio automático** con el equipo.
 
   <p align="center">
-    <img src="docs/panel.png" width="49%" alt="Panel de control: lista de VMs con su ícono y estado a la izquierda; a la derecha, la VM debian13 corriendo, con el botón Abrir, las acciones, los checkboxes de qué abrir y de cerrar al apagarse, el grupo SSH activado con el usuario, la IP fija con Buscar en la red, la clave que ya entra sin contraseña, los snapshots y el inicio automático">
+    <img src="docs/panel.png" width="49%" alt="Panel de control: lista de VMs con su ícono y estado a la izquierda; a la derecha, la VM debian13 corriendo, con «✓ entra sin contraseña» en el encabezado, el botón Abrir, las acciones, Red y arranque con la IP 192.168.122.10 (dhcp) e iniciarla al arrancar el equipo, los checkboxes de qué abrir y de cerrar al apagarse, el grupo SSH en la pestaña General con el usuario, la consola y la espera, y los snapshots">
     <img src="docs/panel-windows.png" width="49%" alt="Panel de control con la VM Windows win11 elegida: sin botón SSH en las acciones, el checkbox Abrir SSH deshabilitado y el grupo SSH desactivado, como viene por defecto en Windows">
+  </p>
+  <p align="center">
+    <img src="docs/panel-sin-clave.png" width="49%" alt="La misma VM con la clave sin instalar: el encabezado dice «✗ pide contraseña: enviá la clave (Extras)» y la pestaña Extras muestra Enviar clave SSH, Comprobar y la nota de cuándo aparecen el comando y apagar / reiniciar">
+    <img src="docs/panel-extras.png" width="49%" alt="La misma VM en la pestaña Extras del grupo SSH, con la clave andando: el campo Comando con Enviar, y Apagar (TTY) y Reiniciar (TTY)">
   </p>
 
   Si la VM está apagada, el SSH la inicia, espera a que tenga IP y a que atienda el puerto, y recién ahí conecta.
@@ -47,13 +51,13 @@ Tus máquinas virtuales de [libvirt](https://libvirt.org) a un atajo de teclado 
 ## Requisitos
 
 - Linux con un compositor Wayland compatible con wofi. El atajo se registra solo en KDE Plasma 6; en otros escritorios, asignalo a mano.
-- `virsh`, `virt-manager`, `wofi`, `kitty`, `zsh`, `ssh`, `python3` (3.9 o superior), `notify-send` y `gdbus`. Para el panel, PySide6 (Qt 6). Para copiar la IP, `wl-copy`.
+- `virsh`, `virt-manager`, `wofi`, `kitty`, `bash`, `ssh`, `python3` (3.9 o superior), `notify-send` y `gdbus`. Para el panel, PySide6 (Qt 6). Para copiar la IP, `wl-copy`.
 - Tu usuario en el grupo `libvirt`, para usar `qemu:///system` sin contraseña.
 
 En Debian, Parrot o Ubuntu:
 
 ```bash
-sudo apt install virt-manager libvirt-clients wofi kitty zsh openssh-client python3 python3-pyside6.qtwidgets libnotify-bin libglib2.0-bin wl-clipboard
+sudo apt install virt-manager libvirt-clients wofi kitty bash openssh-client python3 python3-pyside6.qtwidgets libnotify-bin libglib2.0-bin wl-clipboard
 ```
 
 ## Instalación
@@ -80,8 +84,9 @@ El SSH se abre en una pestaña de la kitty abierta con el socket de control remo
 | `wofi-virt` | El menú: clic en una VM la inicia y abre lo que tenga marcado |
 | `wofi-virt --panel [vm]` | Panel de control (ventana Qt), con esa VM elegida |
 | `wofi-virt --open vm` | Lo mismo que elegirla en el menú |
-| `wofi-virt --console vm` | La inicia si hace falta y abre su consola |
+| `wofi-virt --console vm` | La inicia si hace falta y la abre en virt-manager |
 | `wofi-virt --ssh vm` | SSH a la VM, iniciándola si hace falta |
+| `wofi-virt --do acción vm [arg]` | Una acción del panel: `ssh-cmd vm 'uptime'`, `ssh-poweroff`, `ssh-reboot`, `shutdown`, `snapshot-create`, `copy-ip`… |
 | `wofi-virt --list` | Imprime la lista, sin wofi |
 
 ## Configuración
@@ -103,6 +108,8 @@ En `~/.config/wofi-virt/config` ([ejemplo](config.example)). Cada opción se pue
 | `IP.<vm>` | — | IP fija de la VM, si está configurada adentro: libvirt no la ve en su DHCP (se pone en el panel) |
 | `CLOSE.<vm>` | sí | `no`: al apagarse esa VM, no cerrar su consola ni su SSH (se marca en el panel) |
 | `USE_SSH.<vm>` | sí (no en Windows) | `yes` / `no`: SSH activado en esa VM (se marca en el panel) |
+| `SHELL.<vm>` | la de la VM | Consola del SSH: `bash`, `sh` o `ash` (entra con `ssh -t … 'exec <consola> -l'`) |
+| `WAIT.<vm>` | `BOOT_WAIT` | Espera al iniciar esa VM para SSH, en segundos |
 | `BOOT_WAIT` | `90` | Segundos que espera la IP y el puerto al iniciar una VM para SSH |
 
 La IP sale, en este orden, de:
@@ -110,6 +117,8 @@ La IP sale, en este orden, de:
 1. `IP.<vm>`, si la pusiste en el panel.
 2. Los leases del DHCP de libvirt, la tabla ARP o qemu-guest-agent (`virsh domifaddr`).
 3. **La placa de red virtual:** la MAC de cada placa de la VM (`virsh domiflist`) en los vecinos del host en su bridge (`ip neigh show dev virbr0`). Si no está y hace falta la IP (SSH, clave, copiar IP), barre la subred del bridge con un datagrama UDP vacío a cada dirección (sin root ni ping; solo hasta /22) para que el kernel la resuelva, y vuelve a buscar.
+
+De cualquier fuente, se descartan localhost (127.x, como la loopback que informa el agente de la VM), las link-local y las IPs de esta PC: el SSH nunca termina en la PC anfitriona. Tampoco se conecta si la IP fija o el host del usuario SSH apuntan a esta PC.
 
 Así una VM con IP fija configurada adentro se encuentra sola si está en la red del bridge. Con placas `direct` (macvtap) el host no ve a la VM: poné su IP en el panel.
 
