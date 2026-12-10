@@ -18,11 +18,26 @@ OPEN_IN=tab
 SSH_USER=
 SSH_OPTS=-o StrictHostKeyChecking=accept-new
 
+# Clave pública que envía «Enviar clave SSH» (vacío: ~/.ssh/id_ed25519.pub, id_ecdsa o id_rsa;
+# si no hay ninguna, la crea)
+SSH_KEY=
+
 # SSH de una VM puntual: usuario, usuario@host (alias de ~/.ssh/config, DNS…)
 # y opciones extra de ssh. Sin host, se usa la IP que le dio libvirt.
 #SSH.debian13=afimpel
 #SSH.alpinelinux_WWW=root -p 2222
 #SSH.ZSvirt-001=admin@zsvirt.lan
+
+# Qué abre elegir una VM en el menú (lo marcás en el panel): front (consola al frente;
+# si no, minimizada), ssh, las dos separadas por coma o none. Por defecto, front.
+#OPEN.debian13=front,ssh
+
+# IP fija de una VM (configurada adentro de la VM): libvirt no la ve en su DHCP, así que
+# el SSH la usa directo. Se pone en el panel.
+#IP.debian13=192.168.122.50
+
+# Al apagarse la VM se cierran su consola y su pestaña de SSH. Para no hacerlo en una:
+#CLOSE.debian13=no
 
 # Segundos que espera, al iniciar una VM para SSH, a que tenga IP y atienda el puerto
 BOOT_WAIT=90

@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -51,12 +52,36 @@ elif cmd == "snapshot-list":
     print("\n".join(vms[rest[0]].get("snaps", [])))
 elif cmd == "snapshot-create-as":
     vms[rest[0]].setdefault("snaps", []).append(rest[1])
+elif cmd == "domiflist":
+    print(f" vnet0  network  default  virtio  {vms[rest[0]].get('mac', '52:54:00:00:00:99')}")
+elif cmd == "net-info":
+    print("Bridge:         virbr9")
+elif cmd == "domstate":
+    if rest[0] not in vms:
+        sys.exit(1)
+    print({"running": "running", "paused": "paused", "off": "shut off"}[vms[rest[0]]["state"]])
 elif cmd == "dominfo":
     print("Autostart:      " + ("enable" if vms[rest[0]].get("autostart") else "disable"))
 json.dump(vms, open(f"{home}/vms.json", "w"))
 '''
 
 # wofi falso: guarda lo que le mostraron y contesta con la próxima línea de answers
+# ip falso: la subred del bridge y la tabla de vecinos (archivo neigh)
+FAKE_IP = r'''#!/bin/sh
+echo "ip $*" >> "$HOME/calls.log"
+case "$*" in
+  *"-o addr show dev virbr9"*) echo "9: virbr9    inet 10.99.0.1/30 brd 10.99.0.3 scope global virbr9" ;;
+  *"neigh show dev virbr9"*) cat "$HOME/neigh" 2>/dev/null ;;
+esac
+'''
+
+# journalctl falso: lo que imprimiría el script de cierre de KWin (cuántas otras ventanas
+# de virt-manager quedan, del archivo otras; por defecto 1, para no cerrar virt-manager)
+FAKE_JOURNALCTL = r'''#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = "-g" ] && mark=$2; shift; done
+echo "$mark otras=$(cat "$HOME/otras" 2>/dev/null || echo 1)"
+'''
+
 FAKE_WOFI = r'''#!/bin/sh
 echo "wofi $*" >> "$HOME/calls.log"
 n=$(cat "$HOME/wofi.n" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "$HOME/wofi.n"
@@ -82,12 +107,15 @@ class Base(unittest.TestCase):
         self.log.touch()
         (self.home / "answers").touch()
         for name in FAKES:
-            self.fake(name, f'#!/bin/sh\necho "{name} $*" >> "$HOME/calls.log"\n')
+            self.fake(name, f'#!/bin/sh\nprintf "%s\\n" "{name} $*" >> "$HOME/calls.log"\n')
         self.fake("virsh", FAKE_VIRSH.replace("/usr/bin/env python3", sys.executable))
         self.fake("wofi", FAKE_WOFI)
+        self.fake("ip", FAKE_IP)
+        self.fake("journalctl", FAKE_JOURNALCTL)
         self.vms(VMS)
         self.env = {"HOME": str(self.home), "LANG": "C.UTF-8", "WOFI_VIRT_BOOT_WAIT": "0",
                     "XDG_RUNTIME_DIR": str(self.home),
+                    "WOFI_VIRT_NO_WATCH": "1",
                     "PATH": f"{self.home}/fake:{os.environ['PATH']}"}
 
     def fake(self, name, body):
@@ -142,7 +170,7 @@ class TestList(Base):
 
 class TestOpen(Base):
     def test_click_off_vm_starts_and_opens_console(self):
-        self.answers("debian13  —  Parrot OS")
+        self.answers("debian13  —  Parrot OS  →  consola")
         self.app()
         self.assertEqual(self.state("debian13")["state"], "running")
         self.assertEqual(self.calls("virt-manager"),
@@ -151,12 +179,12 @@ class TestOpen(Base):
         self.assertIn('MODE = "max"', (self.home / "wofi-virt-win-debian13.js").read_text())
 
     def test_click_paused_vm_resumes(self):
-        self.answers("‖  sonoma")
+        self.answers("‖  sonoma  →  consola")
         self.app()
         self.assertEqual(self.state("sonoma")["state"], "running")
 
     def test_running_vm_only_console(self):
-        self.answers("●  win7ee  —  192.168.122.20")
+        self.answers("●  win7ee  —  192.168.122.20  →  consola")
         self.app()
         self.assertFalse([c for c in self.calls("virsh") if " start " in c])
         self.assertEqual(len(self.calls("virt-manager")), 1)
@@ -170,20 +198,67 @@ class TestOpen(Base):
         self.assertFalse(self.calls("virt-manager"))
 
 
-class TestPanel(Base):
-    def test_actions_depend_on_state(self):
-        self.answers("debian13  —  Parrot OS")
-        self.app("--panel")
-        off = self.shown(2)
-        self.assertIn("Iniciar y abrir consola", off)
-        self.assertNotIn("Forzar apagado", off)
-        self.answers("●  win7ee  —  192.168.122.20")
-        (self.home / "wofi.n").unlink()
-        self.app("--panel")
-        on = self.shown(2)
-        self.assertIn("Apagar", on)
-        self.assertIn("Copiar IP", on)
-        self.assertNotIn("Iniciar y abrir", on)
+class TestOpenOptions(Base):
+    def conf(self, text):
+        path = self.home / ".config/wofi-virt/config"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def test_open_ssh_only_starts_minimized_and_ssh(self):
+        self.conf("OPEN.debian13=ssh\nSSH.debian13=root\n")
+        self.app("--open", "debian13")
+        self.assertEqual(self.state("debian13")["state"], "running")
+        self.assertIn('MODE = "min"', (self.home / "wofi-virt-win-debian13.js").read_text())
+        self.assertTrue(self.calls("kitty")[0].endswith("root@192.168.122.10"))
+
+    def test_open_front_and_ssh(self):
+        self.conf("OPEN.debian13=front,ssh\nSSH.debian13=root\n")
+        self.app("--open", "debian13")
+        self.assertIn('MODE = "max"', (self.home / "wofi-virt-win-debian13.js").read_text())
+        self.assertEqual(len(self.calls("kitty")), 1)
+
+    def test_open_nothing_marked_running_shows_console(self):
+        self.conf("OPEN.win7ee=none\n")
+        self.app("--open", "win7ee")
+        self.assertEqual(len(self.calls("virt-manager")), 1)
+        self.assertIn('MODE = "max"', (self.home / "wofi-virt-win-win7ee.js").read_text())
+
+    def test_menu_shows_what_opens(self):
+        self.conf("OPEN.win7ee=ssh\nOPEN.debian13=ssh\nOPEN.sonoma=front,ssh\n")
+        out = self.app("--list")
+        self.assertIn("win7ee  —  192.168.122.20  →  SSH\n", out)
+        self.assertIn("debian13  —  Parrot OS  →  SSH + consola minimizada", out)
+        self.assertIn("sonoma  →  consola + SSH", out)
+        self.assertIn("freebsd14  →  consola", out)
+
+    def test_menu_click_uses_options(self):
+        self.conf("OPEN.win7ee=ssh\n")
+        self.answers("●  win7ee  —  192.168.122.20  →  SSH")
+        self.app()
+        self.assertFalse(self.calls("virt-manager"))  # ya corría: solo el SSH
+        self.assertEqual(len(self.calls("kitty")), 1)
+
+    def test_save_option_keeps_other_lines(self):
+        path = self.conf("# mis opciones\nURI=qemu:///system\nSSH.debian13=root\n")
+        code = ("import importlib.util as u, sys; s = u.spec_from_file_location('wv', sys.argv[1]); "
+                "m = u.module_from_spec(s); s.loader.exec_module(m); "
+                "m.save_vm_option('OPEN', 'debian13', 'ssh'); "
+                "m.save_vm_option('SSH', 'debian13', 'admin'); "
+                "m.save_vm_option('OPEN', 'win7ee', 'front'); m.save_vm_option('OPEN', 'win7ee', '')")
+        self.run_py(code)
+        self.assertEqual(path.read_text(), "# mis opciones\nURI=qemu:///system\n"
+                                           "SSH.debian13=admin\nOPEN.debian13=ssh\n")
+
+    def run_py(self, code):
+        r = subprocess.run([sys.executable, "-c", code, str(REPO / "bin/wofi-virt.py")],
+                           env=self.env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class TestActions(Base):
+    def test_unknown_action(self):
+        self.app("--do", "explotar", "debian13", code=1)
 
     def test_ssh_starts_and_uses_ip(self):
         self.app("--ssh", "debian13", WOFI_VIRT_SSH_USER="root")
@@ -194,7 +269,7 @@ class TestPanel(Base):
         self.assertTrue([c for c in self.calls("gdbus")
                          if "loadScript" in c and c.endswith("wofi-virt-win-debian13")])
         js = (self.home / "wofi-virt-win-debian13.js").read_text()
-        self.assertIn('NAME = "debian13"', js)
+        self.assertIn('NAMES = ["debian13", "Parrot OS"]', js)
         self.assertIn('MODE = "min"', js)
         launch = self.calls("kitty")[0]
         self.assertIn("--tab-title ssh debian13", launch)
@@ -208,35 +283,213 @@ class TestPanel(Base):
         self.assertTrue(self.calls("kitty")[0].endswith("ssh -o StrictHostKeyChecking=accept-new "
                                                         "-p 2222 admin@win7.lan"))
 
-    def test_force_off_asks(self):
-        self.answers("⚡  Forzar apagado", "No")
-        self.app("--panel", "win7ee")
-        self.assertEqual(self.state("win7ee")["state"], "running")
-        (self.home / "wofi.n").unlink()
-        self.answers("⚡  Forzar apagado", "Sí, forzar (como desenchufarla)")
-        self.app("--panel", "win7ee")
-        self.assertEqual(self.state("win7ee")["state"], "off")
-
-    def test_snapshot_create_default_name(self):
-        self.answers("📷  Crear snapshot", "")
-        self.app("--panel", "debian13")
-        self.assertRegex(self.state("debian13")["snaps"][0], r"^snap-\d{8}-\d{6}$")
-
-    def test_start_minimized(self):
-        self.answers("▷  Iniciar con la consola minimizada")
-        self.app("--panel", "debian13")
-        self.assertEqual(self.state("debian13")["state"], "running")
-        self.assertEqual(len(self.calls("virt-manager")), 1)
-        self.assertTrue([c for c in self.calls("gdbus") if "loadScript" in c])
-
     def test_ssh_running_vm_no_console(self):
         self.app("--ssh", "win7ee")
         self.assertFalse(self.calls("virt-manager"))
 
+    def test_destroy(self):
+        self.app("--do", "destroy", "win7ee")
+        self.assertEqual(self.state("win7ee")["state"], "off")
+
+    def test_start_minimized(self):
+        self.app("--do", "start-min", "debian13")
+        self.assertEqual(self.state("debian13")["state"], "running")
+        self.assertIn('MODE = "min"', (self.home / "wofi-virt-win-debian13.js").read_text())
+
+    def test_snapshots(self):
+        self.app("--do", "snapshot-create", "debian13")
+        self.app("--do", "snapshot-create", "debian13", "antes-de-actualizar")
+        snaps = self.state("debian13")["snaps"]
+        self.assertRegex(snaps[0], r"^snap-\d{8}-\d{6}$")
+        self.assertEqual(snaps[1], "antes-de-actualizar")
+        self.app("--do", "snapshot-revert", "debian13", "antes-de-actualizar")
+        self.assertIn("snapshot-revert debian13 antes-de-actualizar", self.log.read_text())
+
     def test_copy_ip(self):
-        self.answers("⧉  Copiar IP")
-        self.app("--panel", "win7ee")
+        self.app("--do", "copy-ip", "win7ee")
         self.assertEqual(self.calls("wl-copy"), ["wl-copy 192.168.122.20"])
+
+    def test_autostart(self):
+        self.app("--do", "autostart", "win7ee", "on")
+        self.assertIn("autostart win7ee", self.log.read_text())
+        self.app("--do", "autostart", "win7ee", "off")
+        self.assertIn("autostart --disable win7ee", self.log.read_text())
+
+
+class TestFixedIp(Base):
+    def setUp(self):
+        super().setUp()
+        data = json.loads(json.dumps(VMS))
+        del data["debian13"]["ip"]  # IP fija dentro de la VM: libvirt no la ve
+        self.vms(data)
+        conf = self.home / ".config/wofi-virt/config"
+        conf.parent.mkdir(parents=True)
+        conf.write_text("IP.debian13=10.0.0.50\nSSH.debian13=root\n")
+
+    def test_ssh_uses_fixed_ip(self):
+        self.app("--ssh", "debian13")
+        self.assertTrue(self.calls("kitty")[0].endswith("root@10.0.0.50"))
+        self.assertFalse([c for c in self.calls("virsh") if "domifaddr debian13" in c])
+
+    def test_list_shows_fixed_ip_when_running(self):
+        self.app("--do", "start-min", "debian13")
+        self.assertIn("debian13  —  Parrot OS  —  10.0.0.50", self.app("--list"))
+
+
+class TestNicIp(Base):
+    """IP fija dentro de la VM, sin cargarla en el panel: se encuentra por la MAC de su
+    placa de red virtual en los vecinos del bridge."""
+    def setUp(self):
+        super().setUp()
+        data = json.loads(json.dumps(VMS))
+        del data["debian13"]["ip"]
+        data["debian13"]["mac"] = "52:54:00:05:6c:64"
+        self.vms(data)
+
+    def test_ssh_finds_ip_by_mac(self):
+        (self.home / "neigh").write_text("10.99.0.2 lladdr 52:54:00:05:6c:64 STALE\n")
+        self.app("--ssh", "debian13", WOFI_VIRT_SSH_USER="root")
+        self.assertTrue(self.calls("kitty")[0].endswith("root@10.99.0.2"))
+
+    def test_failed_neighbor_is_ignored(self):
+        (self.home / "neigh").write_text("10.99.0.2 lladdr 52:54:00:05:6c:64 FAILED\n")
+        self.app("--ssh", "debian13", WOFI_VIRT_SSH_USER="root", code=1)
+        self.assertIn("placa de red virtual", self.calls("notify-send")[-1])
+        # sin vecino, barrió la subred del bridge antes de rendirse
+        self.assertTrue([c for c in self.calls("ip") if "-o addr show dev virbr9" in c])
+        self.assertFalse(self.calls("kitty"))
+
+
+class TestCloseOnOff(Base):
+    def test_ssh_tab_closes_and_is_marked(self):
+        self.app("--ssh", "win7ee", WOFI_VIRT_SSH_USER="root")
+        launch = self.calls("kitty")[0]
+        self.assertIn("--var wofi_virt_vm=win7ee", launch)
+        self.assertIn("rc == 255", launch)  # solo queda abierta si no llegó a conectar
+        self.assertNotIn("exec zsh -i", launch)
+
+    def test_watch_closes_when_off(self):
+        self.app("--watch", "debian13")  # está apagada: cierra al toque
+        self.assertTrue([c for c in self.calls("gdbus") if "loadScript" in c
+                         and c.endswith("wofi-virt-close-debian13")])
+        self.assertIn("w.closeWindow()", (self.home / "wofi-virt-close-debian13.js").read_text())
+        self.assertIn("kitty @ --to unix:/tmp/mykitty close-window --match var:wofi_virt_vm=debian13",
+                      self.calls("kitty"))
+
+    def manager_process(self):
+        """Un proceso que se hace pasar por el virt-manager falso del PATH."""
+        # como el real: python3 /usr/bin/virt-manager …
+        fake = self.home / "fake/virt-manager"
+        fake.write_text("import time\ntime.sleep(30)\n")
+        proc = subprocess.Popen([sys.executable, str(fake), "--connect", "qemu:///system"])
+        self.addCleanup(proc.kill)
+        return proc
+
+    def test_watch_quits_manager_if_no_other_window(self):
+        (self.home / "otras").write_text("0")
+        proc = self.manager_process()
+        self.app("--watch", "debian13")
+        self.assertEqual(proc.wait(timeout=5), -15)  # SIGTERM
+
+    def test_watch_keeps_manager_with_other_windows(self):
+        (self.home / "otras").write_text("2")
+        proc = self.manager_process()
+        self.app("--watch", "debian13")
+        time.sleep(0.5)
+        self.assertIsNone(proc.poll())
+
+    def test_watch_respects_close_no(self):
+        conf = self.home / ".config/wofi-virt/config"
+        conf.parent.mkdir(parents=True)
+        conf.write_text("CLOSE.debian13=no\n")
+        self.app("--watch", "debian13")
+        self.assertFalse(self.calls("kitty"))
+        self.assertFalse(self.calls("gdbus"))
+
+    def test_console_starts_watcher_that_closes_on_poweroff(self):
+        env = {k: v for k, v in self.env.items() if k != "WOFI_VIRT_NO_WATCH"}
+        env["WOFI_VIRT_WATCH_EVERY"] = "0.2"
+        r = subprocess.run([sys.executable, REPO / "bin/wofi-virt.py", "--console", "win7ee"],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lock = self.home / "wofi-virt-watch-win7ee.pid"
+        for _ in range(50):
+            if lock.exists():
+                break
+            time.sleep(0.1)
+        self.assertTrue(lock.exists(), "no arrancó el vigilante")
+        self.assertFalse(self.calls("kitty"))  # todavía corre: no cerró nada
+        self.app("--do", "destroy", "win7ee")
+        for _ in range(50):
+            if self.calls("kitty"):
+                break
+            time.sleep(0.1)
+        self.assertIn("close-window --match var:wofi_virt_vm=win7ee", self.calls("kitty")[-1])
+        for _ in range(30):
+            if not lock.exists():
+                break
+            time.sleep(0.1)
+        self.assertFalse(lock.exists())
+
+
+class TestSendKey(Base):
+    def setUp(self):
+        super().setUp()
+        (self.home / ".ssh").mkdir()
+        (self.home / ".ssh/id_ed25519.pub").write_text("ssh-ed25519 AAAA prueba\n")
+
+    def test_send_key_linux(self):
+        self.app("--do", "send-key", "debian13", WOFI_VIRT_SSH_USER="root")
+        launch = self.calls("kitty")[0]
+        self.assertIn("--tab-title clave ssh debian13", launch)
+        self.assertIn(f"ssh-copy-id -i {self.home}/.ssh/id_ed25519.pub", launch)
+        self.assertIn("root@192.168.122.10", launch)
+        self.assertNotIn("ssh-keygen", launch)
+
+    def test_send_key_creates_key_if_missing(self):
+        (self.home / ".ssh/id_ed25519.pub").unlink()
+        self.app("--do", "send-key", "debian13", WOFI_VIRT_SSH_USER="root")
+        self.assertIn(f"ssh-keygen -t ed25519 -f {self.home}/.ssh/id_ed25519", self.calls("kitty")[0])
+
+    def test_send_key_needs_user(self):
+        self.app("--do", "send-key", "debian13", code=1)
+        self.assertIn("usuario", self.calls("notify-send")[-1])
+        self.assertFalse(self.calls("kitty"))
+
+    def test_send_key_only_linux(self):
+        self.app("--do", "send-key", "win7ee", WOFI_VIRT_SSH_USER="admin", code=1)
+        self.assertIn("solo para VMs Linux", self.calls("notify-send")[-1])
+
+
+try:
+    import PySide6.QtWidgets  # noqa: F401
+    HAVE_QT = True
+except ImportError:
+    HAVE_QT = False
+
+
+@unittest.skipUnless(HAVE_QT, "sin PySide6")
+class TestPanelWindow(Base):
+    """Arma la ventana fuera de pantalla (offscreen) y recorre todas las VMs."""
+    def test_builds_for_every_vm(self):
+        code = """
+import importlib.util as u, os, sys
+s = u.spec_from_file_location('wv', sys.argv[1]); wv = u.module_from_spec(s); s.loader.exec_module(wv)
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+import wofi_virt_panel as P
+from PySide6.QtWidgets import QApplication
+app = QApplication([])
+win = P.Panel(wv, wv.load_vms(), 'win7ee')
+assert win.current['name'] == 'win7ee', win.current
+for i in range(win.list.count()):
+    win.list.setCurrentRow(i)
+    print(win.current['name'])
+"""
+        r = subprocess.run([sys.executable, "-c", code, str(REPO / "bin/wofi-virt.py")],
+                           env={**self.env, "QT_QPA_PLATFORM": "offscreen"},
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(r.stdout.split()), sorted(VMS))
 
 
 if __name__ == "__main__":

@@ -10,34 +10,42 @@
 Tus máquinas virtuales de [libvirt](https://libvirt.org) a un atajo de teclado (**Meta+Shift+V**): las elegís en [wofi](https://hg.sr.ht/~scoopta/wofi), cada una con el ícono de su sistema (🐧 Linux, Windows, macOS), y al hacer clic **se inicia y se abre su consola** en [virt-manager](https://virt-manager.org).
 
 <p align="center">
-  <img src="docs/menu.png" alt="Menú de wofi con Panel de control, Abrir virt-manager y siete VMs de ejemplo: dos corriendo con su IP, una pausada y cuatro apagadas, cada una con el ícono de su sistema">
+  <img src="docs/menu.png" alt="Menú de wofi con Panel de control, Abrir virt-manager y siete VMs de ejemplo: dos corriendo con su IP, una pausada y cuatro apagadas, cada una con el ícono de su sistema y, al final, qué abre al elegirla: consola, consola + SSH o SSH + consola minimizada">
 </p>
 
 ¿Usás otro menú, otro visor u otra terminal? Con [`prompt.md`](prompt.md), un asistente de IA te arma uno a medida: te pregunta **en qué menú** querés ver las VMs (rofi, fuzzel, fzf…), **con qué abrir su pantalla**, **en qué terminal el SSH** y **cómo abrirlo**.
 
 ## Qué hace
 
-- **Un clic y a usarla:** si la VM está apagada la inicia, si está pausada la reanuda, y abre su consola. Si ya está corriendo, solo la consola.
+- **Un clic y a usarla:** si la VM está apagada la inicia, si está pausada la reanuda, y abre lo que tenga marcado en el panel: la consola (al frente o minimizada) y, si querés, el SSH. Por defecto, la consola al frente. Cada VM muestra en el menú qué va a abrir (`→  consola + SSH`).
 - **Nunca sin ventana, nunca suelta:** cada vez que el lanzador inicia o reanuda una VM, su consola queda abierta, siempre maximizada: al frente si la elegiste en el menú, minimizada si la iniciaste para entrar por SSH o con «Iniciar con la consola minimizada» (y al restaurarla aparece maximizada). En KDE Plasma lo hacen una regla de ventana de KWin, que instala `install.sh`, y un script de KWin; en otros escritorios la ventana se abre como venga.
 - **Se reconoce de un vistazo:** pingüino para Linux, ventana para Windows, manzana para macOS y un monitor para el resto (BSD, etc.). Lo saca del id de libosinfo que guarda virt-manager y, si no hay, del nombre de la VM.
+- **Se cierra sola:** al terminar el SSH se cierra su pestaña (si no llegó a conectar, queda el error hasta una tecla), y al apagarse la VM se cierran su consola y su SSH, y también virt-manager si no le queda otra ventana abierta (otra consola, la principal). Lo hace un vigilante liviano, uno por VM, que queda al abrirlas (`wofi-virt --watch vm`).
 - **Estado a la vista:** `●` corriendo (con su IP), `‖` pausada, nada si está apagada. Las que corren van primero.
-- **Panel de control** (`⚙  Panel de control` o `wofi-virt --panel`), con las opciones que tienen sentido según el estado:
-  - **SSH** en una pestaña de [kitty](https://sw.kovidgoyal.net/kitty/). Si la VM está apagada, la inicia (con la consola minimizada), espera a que tenga IP y a que atienda el puerto, y recién ahí conecta.
-  - Copiar la IP, apagar (ACPI), reiniciar, pausar / reanudar y forzar el apagado (con confirmación).
-  - Snapshots: crear, volver a uno y borrar (con confirmación).
-  - Inicio automático con el equipo: activar o desactivar.
-  - Abrir los detalles de la VM en virt-manager.
+- **Panel de control** (`⚙  Panel de control` o `wofi-virt --panel [vm]`): una ventana Qt con el estilo, los colores y los íconos de KDE Plasma. A la izquierda las VMs y, para la elegida:
+  - **Abrir:** el botón de arriba, o doble clic (o Enter) en la lista, la abre igual que desde el menú.
+  - **Acciones** según el estado: iniciar (con la consola al frente o minimizada), consola, SSH, copiar la IP, apagar (ACPI), reiniciar, pausar / reanudar, forzar el apagado (con confirmación) y detalles en virt-manager.
+  - **Al abrirla:** checkboxes para elegir qué se abre por defecto: la consola al frente (si no, minimizada) y el SSH en [kitty](https://sw.kovidgoyal.net/kitty/). Y si, al apagarse la VM, se cierran su consola y su pestaña de SSH (por defecto, sí).
+  - **SSH:** el usuario y la IP fija de esa VM (si la tiene; «Buscar en la red» la encuentra por la MAC de su placa) y, en las Linux, **Enviar clave SSH**: corre `ssh-copy-id` en kitty (pide la contraseña una vez; si no tenés clave, primero la crea) y desde ahí el SSH entra directo. El panel muestra si ya entra sin contraseña.
+  - **Snapshots:** crear, volver a uno y borrar (con confirmación).
+  - **Inicio automático** con el equipo.
+
+  <p align="center">
+    <img src="docs/panel.png" alt="Panel de control: lista de VMs con su ícono y estado a la izquierda; a la derecha, la VM debian13 corriendo, con el botón Abrir, las acciones, los checkboxes de qué abrir y de cerrar al apagarse, el usuario SSH, la IP fija con Buscar en la red, la clave que ya entra sin contraseña, los snapshots y el inicio automático">
+  </p>
+
+  Si la VM está apagada, el SSH la inicia, espera a que tenga IP y a que atienda el puerto, y recién ahí conecta.
 
 ## Requisitos
 
 - Linux con un compositor Wayland compatible con wofi. El atajo se registra solo en KDE Plasma 6; en otros escritorios, asignalo a mano.
-- `virsh`, `virt-manager`, `wofi`, `kitty`, `zsh`, `ssh`, `python3` (3.9 o superior), `notify-send` y `gdbus`. Para copiar la IP, `wl-copy`.
+- `virsh`, `virt-manager`, `wofi`, `kitty`, `zsh`, `ssh`, `python3` (3.9 o superior), `notify-send` y `gdbus`. Para el panel, PySide6 (Qt 6). Para copiar la IP, `wl-copy`.
 - Tu usuario en el grupo `libvirt`, para usar `qemu:///system` sin contraseña.
 
 En Debian, Parrot o Ubuntu:
 
 ```bash
-sudo apt install virt-manager libvirt-clients wofi kitty zsh openssh-client python3 libnotify-bin libglib2.0-bin wl-clipboard
+sudo apt install virt-manager libvirt-clients wofi kitty zsh openssh-client python3 python3-pyside6.qtwidgets libnotify-bin libglib2.0-bin wl-clipboard
 ```
 
 ## Instalación
@@ -61,8 +69,9 @@ El SSH se abre en una pestaña de la kitty abierta con el socket de control remo
 
 | Comando | Qué hace |
 |---|---|
-| `wofi-virt` | El menú: clic en una VM la inicia y abre su consola |
-| `wofi-virt --panel [vm]` | Panel de control (sin VM, primero la elegís) |
+| `wofi-virt` | El menú: clic en una VM la inicia y abre lo que tenga marcado |
+| `wofi-virt --panel [vm]` | Panel de control (ventana Qt), con esa VM elegida |
+| `wofi-virt --open vm` | Lo mismo que elegirla en el menú |
 | `wofi-virt --console vm` | La inicia si hace falta y abre su consola |
 | `wofi-virt --ssh vm` | SSH a la VM, iniciándola si hace falta |
 | `wofi-virt --list` | Imprime la lista, sin wofi |
@@ -80,17 +89,28 @@ En `~/.config/wofi-virt/config` ([ejemplo](config.example)). Cada opción se pue
 | `OPEN_IN` | `tab` | SSH en una pestaña (`tab`) o en una ventana nueva (`window`) |
 | `SSH_USER` | vacío | Usuario de SSH para todas (vacío: el de `~/.ssh/config` o el tuyo) |
 | `SSH_OPTS` | `-o StrictHostKeyChecking=accept-new` | Opciones de ssh para todas |
+| `SSH_KEY` | vacío | Clave pública que envía «Enviar clave SSH» (vacío: `~/.ssh/id_ed25519.pub`, `id_ecdsa` o `id_rsa`) |
 | `SSH.<vm>` | — | SSH de una VM: `usuario`, `usuario@host` y opciones, p. ej. `SSH.alpinelinux_WWW=root -p 2222` |
+| `OPEN.<vm>` | `front` | Qué abre elegirla en el menú: `front`, `ssh`, `front,ssh` o `none` (se marca en el panel) |
+| `IP.<vm>` | — | IP fija de la VM, si está configurada adentro: libvirt no la ve en su DHCP (se pone en el panel) |
+| `CLOSE.<vm>` | sí | `no`: al apagarse esa VM, no cerrar su consola ni su SSH (se marca en el panel) |
 | `BOOT_WAIT` | `90` | Segundos que espera la IP y el puerto al iniciar una VM para SSH |
 
-La IP sale de los leases de DHCP de libvirt, de la tabla ARP o de qemu-guest-agent, en ese orden. Con una red puenteada (bridge) sin agente no hay IP: poné el host en `SSH.<vm>`.
+La IP sale, en este orden, de:
+
+1. `IP.<vm>`, si la pusiste en el panel.
+2. Los leases del DHCP de libvirt, la tabla ARP o qemu-guest-agent (`virsh domifaddr`).
+3. **La placa de red virtual:** la MAC de cada placa de la VM (`virsh domiflist`) en los vecinos del host en su bridge (`ip neigh show dev virbr0`). Si no está y hace falta la IP (SSH, clave, copiar IP), barre la subred del bridge con un datagrama UDP vacío a cada dirección (sin root ni ping; solo hasta /22) para que el kernel la resuelva, y vuelve a buscar.
+
+Así una VM con IP fija configurada adentro se encuentra sola si está en la red del bridge. Con placas `direct` (macvtap) el host no ve a la VM: poné su IP en el panel.
 
 ## Cómo funciona
 
 ```
  Meta+Shift+V ──▶ wofi-virt ──▶ wofi ──▶ virsh start ──▶ virt-manager --show-domain-console
                      │                      │
-                     │                      └─ panel ──▶ kitty @ launch ──▶ ssh usuario@IP
+                     │                      └─ ssh ──▶ kitty @ launch ──▶ ssh usuario@IP
+                     ├── panel (Qt) ──▶ wofi-virt --do <acción> <vm>   (en segundo plano)
                      └── virsh list / dumpxml / domifaddr   (estado, sistema, IP)
 ```
 
@@ -100,7 +120,7 @@ La IP sale de los leases de DHCP de libvirt, de la tabla ARP o de qemu-guest-age
 python3 -m unittest discover -s tests -v
 ```
 
-Las pruebas usan un `HOME` temporal y comandos falsos (`virsh`, `wofi`, `kitty`, `virt-manager`…): no tocan tus VMs. El CI de GitHub Actions corre además `shellcheck` y `desktop-file-validate`. Los cambios de cada versión están en [CHANGELOG.md](CHANGELOG.md); al empujar un tag `wv-AAAAMM-vN.N.N`, el CI crea el release con esas notas.
+Las pruebas usan un `HOME` temporal y comandos falsos (`virsh`, `wofi`, `kitty`, `virt-manager`…): no tocan tus VMs. La ventana del panel se arma fuera de pantalla (`QT_QPA_PLATFORM=offscreen`) si hay PySide6. El CI de GitHub Actions corre además `shellcheck` y `desktop-file-validate`. Los cambios de cada versión están en [CHANGELOG.md](CHANGELOG.md); al empujar un tag `wv-AAAAMM-vN.N.N`, el CI crea el release con esas notas.
 
 ## Desinstalar
 

@@ -153,6 +153,7 @@ gdbus emit --session --object-path /KIconLoader --signal org.kde.KIconLoader.ico
 command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 >/dev/null 2>&1 || true
 shortcut_set
 rule_set
+python3 -c "import PySide6.QtWidgets" 2>/dev/null || echo "Ojo: el panel de control necesita PySide6 (sudo apt install python3-pyside6.qtwidgets)"
 grep -qw libvirt <<<"$(id -nG)" || echo "Ojo: tu usuario no está en el grupo libvirt (sudo usermod -aG libvirt $USER)"
 
 echo "Listo. Probalo con: $BIN"

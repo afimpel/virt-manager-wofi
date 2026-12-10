@@ -2,14 +2,22 @@
 """Lanzador de máquinas virtuales de libvirt: wofi para elegir, virt-manager para verlas.
 
   wofi-virt               menú: las VMs con el ícono de su sistema; al elegir una, la
-                          inicia si está apagada (o la reanuda) y abre su consola
-  wofi-virt --panel [vm]  panel de control: SSH, apagar, reiniciar, snapshots…
+                          inicia si está apagada (o la reanuda) y abre lo que tenga
+                          marcado en el panel (consola al frente o minimizada, SSH)
+  wofi-virt --panel [vm]  panel de control (ventana GTK): acciones, qué abrir por
+                          defecto, usuario y clave SSH, snapshots, inicio automático
   wofi-virt --console vm  la inicia si hace falta y abre su consola
   wofi-virt --ssh vm      SSH en kitty; si está apagada, la inicia y espera la IP
+  wofi-virt --open vm     lo mismo que elegirla en el menú
+  wofi-virt --do acción vm [arg]
+                          una acción del panel (ver ACTIONS); la usa el panel GTK
+  wofi-virt --watch vm    espera a que la VM se apague y cierra su consola y su SSH
+                          (lo lanza solo al abrirlas, salvo CLOSE.<vm>=no)
   wofi-virt --list        imprime la lista, sin wofi
 
 Opciones en ~/.config/wofi-virt/config (ver config.example).
 """
+import ipaddress
 import json
 import os
 import re
@@ -26,13 +34,16 @@ HOME = Path.home()
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "wofi-virt/config"
 DEFAULTS = {"URI": "qemu:///system", "ICONS": "img", "ICON_SIZE": "28",
             "KITTY_SOCKET": "unix:/tmp/mykitty", "OPEN_IN": "tab", "SSH_USER": "",
-            "SSH_OPTS": "-o StrictHostKeyChecking=accept-new", "BOOT_WAIT": "90"}
+            "SSH_OPTS": "-o StrictHostKeyChecking=accept-new", "SSH_KEY": "",
+            "BOOT_WAIT": "90"}
+PER_VM = ("SSH", "OPEN", "IP", "CLOSE")  # líneas SSH.<vm>=…, OPEN.<vm>=…, etc. del config
 
 
 def read_config():
     """Valores por defecto < archivo (CLAVE=valor) < variables WOFI_VIRT_CLAVE.
-    Las líneas SSH.<vm>=… van aparte: el SSH de cada VM."""
-    conf, per_vm = dict(DEFAULTS), {}
+    Las líneas SSH.<vm>=…, OPEN.<vm>=…, IP.<vm>=… y CLOSE.<vm>=… van aparte: las opciones
+    de cada VM."""
+    conf, per_vm = dict(DEFAULTS), {k: {} for k in PER_VM}
     try:
         lines = CONFIG.read_text().splitlines()
     except OSError:
@@ -42,14 +53,40 @@ def read_config():
         key, value = key.strip(), value.strip()
         if not sep or key.startswith("#"):
             continue
-        if key.startswith("SSH."):
-            per_vm[key[4:]] = value
+        prefix, dot, vm = key.partition(".")
+        if dot and prefix in per_vm:
+            per_vm[prefix][vm] = value
         elif key in conf:
             conf[key] = value
     return {k: os.environ.get(f"WOFI_VIRT_{k}", v) for k, v in conf.items()}, per_vm
 
 
-CONF, SSH_VM = read_config()
+def save_vm_option(prefix, vm, value):
+    """Escribe PREFIX.<vm>=valor en el config (vacío: la saca), sin tocar lo demás."""
+    key = f"{prefix}.{vm}"
+    try:
+        lines = CONFIG.read_text().splitlines()
+    except OSError:
+        lines = []
+    out, done = [], False
+    for line in lines:
+        if line.partition("=")[0].strip() == key:
+            if value and not done:
+                out.append(f"{key}={value}")
+            done = True
+        else:
+            out.append(line)
+    if value and not done:
+        out.append(f"{key}={value}")
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    CONFIG.write_text("\n".join(out) + "\n")
+    VM_OPTS[prefix][vm] = value
+    if not value:
+        VM_OPTS[prefix].pop(vm, None)
+
+
+CONF, VM_OPTS = read_config()
+SSH_VM = VM_OPTS["SSH"]
 URI = CONF["URI"]
 KITTY_SOCKET = CONF["KITTY_SOCKET"]
 KITTY_TYPE = "os-window" if CONF["OPEN_IN"] == "window" else "tab"
@@ -136,11 +173,83 @@ def os_kind(xml_text, name):
     return "other"
 
 
-def ip_of(name):
+def ip_of(name, scan=False):
+    """La IP fija de IP.<vm> si la tiene; si no, la que sabe libvirt (leases del DHCP,
+    tabla ARP o qemu-guest-agent) y, por último, la de la MAC de su placa de red virtual
+    en los vecinos del host. Una IP fija configurada en la VM no está en los leases.
+    scan: si no aparece, barre la subred del bridge para que el kernel la resuelva."""
+    fixed = VM_OPTS["IP"].get(name)
+    if fixed:
+        return fixed
     for source in ("lease", "arp", "agent"):
         m = re.search(r"ipv4\s+([\d.]+)/", virsh("domifaddr", name, "--source", source).stdout)
         if m:
             return m.group(1)
+    return nic_ip(name, scan)
+
+
+def vm_nics(name):
+    """[(bridge del host, MAC)] de las placas de red virtuales de la VM."""
+    nics = []
+    for line in virsh("domiflist", name).stdout.splitlines():
+        cols = line.split()
+        if len(cols) < 5 or not re.fullmatch(r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", cols[4].lower()):
+            continue
+        kind, source, mac = cols[1], cols[2], cols[4].lower()
+        if kind == "network":
+            m = re.search(r"^Bridge:\s+(\S+)", virsh("net-info", source).stdout, re.M)
+            if not m:
+                continue
+            source = m.group(1)
+        elif kind != "bridge":
+            continue  # direct (macvtap), user…: el host no ve a la VM como vecina
+        nics.append((source, mac))
+    return nics
+
+
+def neigh_ip(bridge, mac):
+    r = subprocess.run(["ip", "-4", "neigh", "show", "dev", bridge], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        cols = line.split()
+        if "lladdr" in cols and cols[cols.index("lladdr") + 1].lower() == mac and \
+                not {"FAILED", "INCOMPLETE"} & set(cols):
+            return cols[0]
+    return None
+
+
+def sweep(bridge):
+    """Un datagrama UDP vacío a cada dirección de la subred del bridge: sin root ni ping,
+    alcanza para que el kernel resuelva ARP y la VM aparezca en los vecinos."""
+    r = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", bridge],
+                       capture_output=True, text=True)
+    m = re.search(r"inet\s+(\S+)", r.stdout)
+    if not m:
+        return False
+    net = ipaddress.ip_interface(m.group(1)).network
+    if net.num_addresses > 1024:  # más grande que /22: no se barre
+        return False
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setblocking(False)
+        for host in net.hosts():
+            try:
+                s.sendto(b"", (str(host), 9))  # puerto discard
+            except OSError:
+                pass
+    return True
+
+
+def nic_ip(name, scan=False):
+    nics = vm_nics(name)
+    for bridge, mac in nics:
+        ip = neigh_ip(bridge, mac)
+        if ip:
+            return ip
+    if scan and any([sweep(bridge) for bridge in {b for b, _ in nics}]):
+        time.sleep(1.5)  # que lleguen las respuestas de ARP
+        for bridge, mac in nics:
+            ip = neigh_ip(bridge, mac)
+            if ip:
+                return ip
     return None
 
 
@@ -161,9 +270,20 @@ def load_vms():
     return sorted(vms, key=lambda v: (order[v["state"]], v["name"].lower()))
 
 
+def opens(vm):
+    """Qué abre elegirla, según lo marcado en el panel (para mostrarlo en el menú)."""
+    o = open_options(vm)
+    if not o["ssh"]:
+        return "consola"
+    if o["front"]:
+        return "consola + SSH"
+    # solo SSH: si la tiene que iniciar o reanudar, la consola se abre igual, minimizada
+    return "SSH" if vm["state"] == "running" else "SSH + consola minimizada"
+
+
 def label(vm):
     parts = [vm["name"], vm["title"], vm["ip"]]
-    text = f"{MARK[vm['state']]}  " + "  —  ".join(p for p in parts if p)
+    text = f"{MARK[vm['state']]}  " + "  —  ".join(p for p in parts if p) + f"  →  {opens(vm)}"
     if CONF["ICONS"] == "emoji":
         return f"{EMOJI[vm['os']]}  {text}"
     return text
@@ -208,12 +328,16 @@ def manager(*args):
 # Si ya estaba abierta: con "max" la trae maximizada; con "min", si está minimizada la deja
 # así y si no, solo la maximiza. Se descarga sola al terminar.
 WINDOW_JS = """
-const NAME = %s, PLUGIN = %s, MODE = %s;
+// virt-manager titula la ventana con el título de la VM si tiene, si no con su nombre
+const NAMES = %s, PLUGIN = %s, MODE = %s;
+function ownCaption(c) {
+  return NAMES.some(function (n) { return String(c).indexOf(n + " ") === 0; });
+}
 // virt-manager trae la ventana al frente (present) justo después de mostrarla: durante
 // este tiempo, si se des-minimiza, se la vuelve a minimizar
 const GUARD_MS = 4000;
 function isVmWindow(w) {
-  return String(w.resourceClass) === "virt-manager" && String(w.caption).indexOf(NAME + " ") === 0;
+  return String(w.resourceClass) === "virt-manager" && ownCaption(w.caption);
 }
 function unload() {
   callDBus("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", PLUGIN);
@@ -279,17 +403,31 @@ def kwin(method, *args):
                           capture_output=True, text=True)
 
 
-def place_window(name, minimized=False):
-    """En Wayland no se puede maximizar ni minimizar una ventana ajena desde afuera: se le
-    pide a KWin. Fuera de KDE Plasma no hace nada y la ventana se abre como venga."""
+def safe(name):
+    return re.sub(r"[^A-Za-z0-9_-]", "_", name)
+
+
+def runtime_dir():
+    return Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+
+
+def captions(name):
+    """Con qué empieza el título de su ventana en virt-manager: el título de la VM si
+    tiene (<title> del XML), si no el nombre. Se buscan los dos."""
+    try:
+        title = (ET.fromstring(virsh("dumpxml", name).stdout).findtext("title") or "").strip()
+    except ET.ParseError:
+        title = ""
+    return [name] + ([title] if title and title != name else [])
+
+
+def kwin_script(plugin, js):
+    """Carga y corre un script de KWin. Fuera de KDE Plasma no hace nada."""
     if not shutil.which("gdbus"):
         return
-    plugin = "wofi-virt-win-" + re.sub(r"[^A-Za-z0-9_-]", "_", name)
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
-    script = runtime / f"{plugin}.js"
-    mode = "min" if minimized else "max"
+    script = runtime_dir() / f"{plugin}.js"
     try:
-        script.write_text(WINDOW_JS % (json.dumps(name), json.dumps(plugin), json.dumps(mode)))
+        script.write_text(js)
     except OSError:
         return
     kwin("unloadScript", plugin)  # uno viejo, si quedó colgado
@@ -297,9 +435,117 @@ def place_window(name, minimized=False):
         kwin("start")
 
 
+def place_window(name, minimized=False):
+    """En Wayland no se puede maximizar ni minimizar una ventana ajena desde afuera: se le
+    pide a KWin. Fuera de KDE Plasma no hace nada y la ventana se abre como venga."""
+    plugin = "wofi-virt-win-" + safe(name)
+    mode = "min" if minimized else "max"
+    kwin_script(plugin, WINDOW_JS % (json.dumps(captions(name)), json.dumps(plugin),
+                                     json.dumps(mode)))
+
+
+# Cierra las ventanas de la VM en virt-manager (consola y detalles), cuenta cuántas otras
+# de virt-manager quedan (lo imprime al journal con una marca, para que lo lea quien lo
+# cargó) y se descarga
+CLOSE_JS = """
+const NAMES = %s, PLUGIN = %s, MARK = %s;
+let others = 0;
+workspace.windowList().forEach(function (w) {
+  if (String(w.resourceClass) !== "virt-manager") return;
+  if (NAMES.some(function (n) { return String(w.caption).indexOf(n + " ") === 0; }))
+    w.closeWindow();
+  else
+    others++;
+});
+print(MARK + " otras=" + others);
+callDBus("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", PLUGIN);
+"""
+
+
+def close_on_off(name):
+    return VM_OPTS["CLOSE"].get(name, "yes").lower() not in ("no", "0", "false")
+
+
+def close_vm_windows(name):
+    """Cierra su consola y su pestaña de SSH; si no queda ninguna otra ventana de
+    virt-manager (otra consola, la principal, un diálogo), cierra también virt-manager."""
+    plugin = "wofi-virt-close-" + safe(name)
+    mark = f"wofi-virt-close-{os.getpid()}-{time.time_ns()}"
+    kwin_script(plugin, CLOSE_JS % (json.dumps(captions(name)), json.dumps(plugin),
+                                    json.dumps(mark)))
+    kitty("close-window", "--match", f"var:wofi_virt_vm={name}")
+    if kwin_others(mark) == 0:
+        quit_manager()
+
+
+def kwin_others(mark):
+    """Cuántas otras ventanas de virt-manager contó el script de cierre (None: no se sabe)."""
+    for _ in range(10):
+        r = subprocess.run(["journalctl", "--user", "--since", "-1min", "--no-pager", "-o", "cat",
+                            "-g", mark], capture_output=True, text=True)
+        m = re.search(re.escape(mark) + r" otras=(\d+)", r.stdout)
+        if m:
+            return int(m.group(1))
+        time.sleep(0.3)
+    return None
+
+
+def quit_manager():
+    """Termina los virt-manager de tu usuario (el ejecutable del PATH), ya sin ventanas."""
+    exe = shutil.which("virt-manager")
+    if not exe:
+        return
+    exe = os.path.realpath(exe)
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if proc.stat().st_uid != os.getuid():
+                continue
+            args = proc.joinpath("cmdline").read_bytes().split(b"\0")
+            if any(a and os.path.realpath(a.decode(errors="replace")) == exe for a in args[:2]):
+                os.kill(int(proc.name), 15)
+        except (OSError, ValueError):
+            continue
+
+
+def start_watch(name):
+    """Deja corriendo `--watch` para cerrar consola y SSH cuando la VM se apague."""
+    if close_on_off(name) and not os.environ.get("WOFI_VIRT_NO_WATCH"):
+        detached(sys.executable, str(Path(__file__).resolve()), "--watch", name)
+
+
+def vm_state(name):
+    r = virsh("domstate", name)
+    return r.stdout.strip() if r.returncode == 0 else "gone"
+
+
+def watch(vm):
+    """Uno por VM: si ya hay uno vigilándola, no hace nada. Revisa el estado cada 3 s y,
+    cuando la VM se apaga (o la borran), cierra su consola y su pestaña de SSH."""
+    lock = runtime_dir() / f"wofi-virt-watch-{safe(vm['name'])}.pid"
+    try:
+        pid = int(lock.read_text())
+        if b"--watch" in Path(f"/proc/{pid}/cmdline").read_bytes():
+            return
+    except (OSError, ValueError):
+        pass
+    lock.write_text(str(os.getpid()))
+    try:
+        while vm_state(vm["name"]) not in ("shut off", "crashed", "gone"):
+            time.sleep(float(os.environ.get("WOFI_VIRT_WATCH_EVERY", "3")))
+        if close_on_off(vm["name"]):
+            close_vm_windows(vm["name"])
+    finally:
+        try:
+            if lock.read_text() == str(os.getpid()):
+                lock.unlink()
+        except OSError:
+            pass
+
+
 def vm_window(name, page="console", minimized=False):
     place_window(name, minimized)
     manager(f"--show-domain-{page}", name)
+    start_watch(name)
 
 
 def power_on(vm, show=False):
@@ -324,18 +570,19 @@ def console(vm):
 
 
 def wait_ip(vm):
-    ip = ip_of(vm["name"])
+    ip = ip_of(vm["name"], scan=True)
     if ip:
         return ip
     notify(f"Esperando la IP de {vm['name']}…")
     deadline = time.time() + BOOT_WAIT
     while time.time() < deadline:
         time.sleep(2)
-        ip = ip_of(vm["name"])
+        ip = ip_of(vm["name"], scan=True)
         if ip:
             return ip
-    die(f"{vm['name']} no tiene IP después de {BOOT_WAIT:g} s. ¿Tiene red y DHCP "
-        "(o qemu-guest-agent)?")
+    die(f"{vm['name']} no tiene IP después de {BOOT_WAIT:g} s: no está en el DHCP de "
+        "libvirt ni su placa de red virtual responde en la red. Si tiene IP fija en otra "
+        "red, ponela en el panel.")
 
 
 def wait_port(host, port):
@@ -354,11 +601,21 @@ def kitty(*args):
                           capture_output=True, text=True)
 
 
-def in_kitty(title, *cmd):
+# SSH: al terminar la sesión se cierra la pestaña, salga como salga (exit, la VM que se
+# reinicia o se apaga). Solo si ssh no llegó a conectar (255 en los primeros segundos)
+# queda el error a la vista hasta una tecla.
+SSH_WRAP = ('s=$SECONDS; "$@"; rc=$?; '
+            'if (( rc == 255 && SECONDS - s < 5 )); then '
+            'print -P "\\n%F{red}ssh no pudo conectar (código $rc)%f"; '
+            'read -sk1 "?Tecla para cerrar…"; fi')
+
+
+def in_kitty(title, *cmd, vm=None, close_always=False):
     # zsh interactivo para tener el PATH y los alias de .zshrc. Si el comando falla,
     # queda el shell abierto con el error a la vista; si sale bien, se cierra.
-    cmd = ["zsh", "-ic", '"$@" || exec zsh -i', "zsh", *cmd]
-    if kitty("launch", f"--type={KITTY_TYPE}", "--tab-title", title, *cmd).returncode:
+    cmd = ["zsh", "-ic", SSH_WRAP if close_always else '"$@" || exec zsh -i', "zsh", *cmd]
+    mark = ["--var", f"wofi_virt_vm={vm}"] if vm else []  # para cerrarla al apagarse
+    if kitty("launch", f"--type={KITTY_TYPE}", "--tab-title", title, *mark, *cmd).returncode:
         detached("kitty", "--start-as=maximized", "--listen-on", KITTY_SOCKET, *cmd)
 
 
@@ -373,13 +630,68 @@ def ssh_target(vm):
     return (f"{user}@{ip}" if user else ip), extra, ip
 
 
-def ssh(vm):
+def ssh_ready(vm):
+    """Deja la VM corriendo con sshd atendiendo. Devuelve (destino, opciones de ssh)."""
     booted = power_on(vm)
     dest, extra, ip = ssh_target(vm)
     if booted and ip and BOOT_WAIT > 0:
         port = extra[extra.index("-p") + 1] if "-p" in extra[:-1] else "22"
         wait_port(ip, int(port))
-    in_kitty(f"ssh {vm['name']}", "ssh", *shlex.split(CONF["SSH_OPTS"]), *extra, dest)
+    return dest, [*shlex.split(CONF["SSH_OPTS"]), *extra]
+
+
+def ssh(vm):
+    dest, opts = ssh_ready(vm)
+    in_kitty(f"ssh {vm['name']}", "ssh", *opts, dest, vm=vm["name"], close_always=True)
+    start_watch(vm["name"])
+
+
+def ssh_key():
+    """La clave pública a enviar: SSH_KEY, o la primera que exista de las comunes."""
+    if CONF["SSH_KEY"]:
+        return Path(os.path.expanduser(CONF["SSH_KEY"]))
+    for name in ("id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"):
+        if (HOME / ".ssh" / name).exists():
+            return HOME / ".ssh" / name
+    return HOME / ".ssh/id_ed25519.pub"  # no existe: send_key la crea
+
+
+def send_key(vm):
+    """ssh-copy-id en kitty: pide la contraseña una vez y después el SSH entra directo.
+    Si no tenés clave, primero la crea (ssh-keygen te pregunta la frase)."""
+    if vm["os"] != "linux":
+        die(f"Enviar la clave SSH es solo para VMs Linux ({vm['name']} es {OS_NAME[vm['os']]})")
+    dest, opts = ssh_ready(vm)
+    if "@" not in dest:
+        die(f"Poné el usuario de SSH de {vm['name']} en el panel antes de enviar la clave")
+    key = ssh_key()
+    steps = []
+    if not key.exists():
+        steps.append(shlex.join(["ssh-keygen", "-t", "ed25519", "-f", str(key.with_suffix(""))]))
+    steps.append(shlex.join(["ssh-copy-id", "-i", str(key), *opts, dest]))
+    steps.append(shlex.join(["notify-send", "Máquinas virtuales", "--app-name=wofi-app",
+                             f"--icon={APP_ICON}",
+                             f"Clave SSH instalada en {vm['name']}: ya entra sin contraseña"]))
+    in_kitty(f"clave ssh {vm['name']}", "zsh", "-c", " && ".join(steps))
+
+
+def key_works(vm):
+    """True si el SSH entra sin contraseña; None si no se puede saber (apagada, sin IP)."""
+    if vm["state"] != "running":
+        return None
+    custom = shlex.split(SSH_VM.get(vm["name"], ""))
+    first, extra = (custom[0], custom[1:]) if custom else (CONF["SSH_USER"], [])
+    if "@" in first and first.rpartition("@")[2]:
+        dest = first
+    else:
+        ip = vm.get("ip") or ip_of(vm["name"], scan=True)
+        if not ip or not first:
+            return None
+        dest = f"{first}@{ip}"
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4",
+                        *shlex.split(CONF["SSH_OPTS"]), *extra, dest, "true"],
+                       capture_output=True, stdin=subprocess.DEVNULL)
+    return r.returncode == 0
 
 
 def copy_ip(vm):
@@ -391,127 +703,117 @@ def copy_ip(vm):
         notify(f"IP de {vm['name']}: {ip}")
 
 
-def confirm(question, yes):
-    return wofi(["No", yes], f"{question} > ") == yes
+def open_options(vm):
+    """Qué abre un clic en el menú, según OPEN.<vm> (por defecto, la consola al frente)."""
+    opts = set(VM_OPTS["OPEN"].get(vm["name"], "front").replace(" ", "").split(","))
+    return {"front": "front" in opts, "ssh": "ssh" in opts}
 
 
-def simple(cmd, done, what):
-    def run(vm):
-        virsh_ok(cmd, vm["name"], what=f"No pude {what} {vm['name']}")
-        notify(f"{done}: {vm['name']}")
-    return run
-
-
-def force_off(vm):
-    if confirm(f"¿Forzar el apagado de {vm['name']}?", "Sí, forzar (como desenchufarla)"):
-        simple("destroy", "Apagada a la fuerza", "apagar")(vm)
-
-
-def snapshots(vm):
-    return [s for s in virsh("snapshot-list", vm["name"], "--name").stdout.splitlines() if s.strip()]
-
-
-def snapshot_create(vm):
-    name = wofi([], "nombre del snapshot (vacío: fecha y hora) > ") or \
-        time.strftime("snap-%Y%m%d-%H%M%S")
-    notify(f"Creando el snapshot {name} de {vm['name']}…")
-    virsh_ok("snapshot-create-as", vm["name"], name, what=f"No pude crear el snapshot {name}")
-    notify(f"Snapshot creado: {vm['name']} → {name}")
-
-
-def snapshot_pick(vm, prompt):
-    snaps = snapshots(vm)
-    choice = wofi(snaps[::-1], prompt)  # el más nuevo arriba
-    return choice if choice in snaps else None
-
-
-def snapshot_revert(vm):
-    snap = snapshot_pick(vm, "volver al snapshot > ")
-    if snap and confirm(f"¿Volver {vm['name']} a {snap}?", "Sí, perder lo hecho desde entonces"):
-        virsh_ok("snapshot-revert", vm["name"], snap, what=f"No pude volver a {snap}")
-        notify(f"{vm['name']} volvió al snapshot {snap}")
-
-
-def snapshot_delete(vm):
-    snap = snapshot_pick(vm, "borrar el snapshot > ")
-    if snap and confirm(f"¿Borrar el snapshot {snap}?", f"Sí, borrar {snap}"):
-        virsh_ok("snapshot-delete", vm["name"], snap, what=f"No pude borrar {snap}")
-        notify(f"Snapshot borrado: {vm['name']} → {snap}")
+def open_vm(vm):
+    """Elegirla en el menú: la inicia si hace falta y abre lo marcado en el panel. La
+    ventana se abre siempre que arranca (minimizada si no está marcada al frente)."""
+    o = open_options(vm)
+    if o["front"] or not o["ssh"]:
+        # sin nada marcado, igual algo tiene que abrir: la consola al frente
+        power_on(vm, show=o["front"] or vm["state"] == "running" and not o["ssh"])
+    if o["ssh"]:
+        ssh(vm)
 
 
 def autostart_on(vm):
     return bool(re.search(r"^Autostart:\s+enable", virsh("dominfo", vm["name"]).stdout, re.M))
 
 
-def actions(vm):
-    """Las opciones del panel que tienen sentido en el estado de la VM."""
-    st = vm["state"]
-    acts = []
-    if st == "off":
-        acts += [("▶  Iniciar y abrir consola", console),
-                 ("▷  Iniciar con la consola minimizada", power_on)]
-    else:
-        acts += [("🖥  Abrir consola", console)]
-    acts += [("⌨  SSH" + ("  (la inicia y espera la IP)" if st == "off" else ""), ssh)]
-    if st == "running":
-        acts += [("⧉  Copiar IP", copy_ip),
-                 ("⏻  Apagar", simple("shutdown", "Apagándose", "apagar")),
-                 ("↻  Reiniciar", simple("reboot", "Reiniciándose", "reiniciar")),
-                 ("‖  Pausar", simple("suspend", "Pausada", "pausar"))]
-    if st == "paused":
-        acts += [("▶  Reanudar", power_on)]
-    if st != "off":
-        acts += [("⚡  Forzar apagado", force_off)]
-    acts += [("📷  Crear snapshot", snapshot_create)]
-    if snapshots(vm):
-        acts += [("⟲  Volver a un snapshot…", snapshot_revert),
-                 ("✕  Borrar un snapshot…", snapshot_delete)]
-    if autostart_on(vm):
-        acts += [("★  Inicio automático: sí (desactivar)",
-                  lambda v: (virsh_ok("autostart", "--disable", v["name"], what="No pude"),
-                             notify(f"{v['name']} ya no arranca con el equipo")))]
-    else:
-        acts += [("☆  Inicio automático: no (activar)",
-                  lambda v: (virsh_ok("autostart", v["name"], what="No pude"),
-                             notify(f"{v['name']} va a arrancar con el equipo")))]
-    acts += [("✎  Detalles en virt-manager", lambda v: vm_window(v["name"], "editor"))]
-    return acts
+def snapshots(vm):
+    return [s for s in virsh("snapshot-list", vm["name"], "--name").stdout.splitlines() if s.strip()]
 
 
-def panel(vm):
-    acts = actions(vm)
-    by_label = dict(acts)
-    where = f"  ({vm['ip']})" if vm["ip"] else ""
-    choice = wofi([a for a, _ in acts], f"{OS_NAME[vm['os']]} · {vm['name']}{where} > ")
-    if choice in by_label:
-        by_label[choice](vm)
-    elif choice:
-        die(f"No hay una opción que coincida con: {choice}")
+def simple(cmd, done, what):
+    def run(vm, *_):
+        virsh_ok(cmd, vm["name"], what=f"No pude {what} {vm['name']}")
+        notify(f"{done}: {vm['name']}")
+    return run
+
+
+def snapshot_create(vm, name=""):
+    name = name or time.strftime("snap-%Y%m%d-%H%M%S")
+    notify(f"Creando el snapshot {name} de {vm['name']}…")
+    virsh_ok("snapshot-create-as", vm["name"], name, what=f"No pude crear el snapshot {name}")
+    notify(f"Snapshot creado: {vm['name']} → {name}")
+
+
+def snapshot_revert(vm, snap):
+    virsh_ok("snapshot-revert", vm["name"], snap, what=f"No pude volver a {snap}")
+    notify(f"{vm['name']} volvió al snapshot {snap}")
+
+
+def snapshot_delete(vm, snap):
+    virsh_ok("snapshot-delete", vm["name"], snap, what=f"No pude borrar {snap}")
+    notify(f"Snapshot borrado: {vm['name']} → {snap}")
+
+
+def autostart(vm, on):
+    virsh_ok("autostart", *([] if on == "on" else ["--disable"]), vm["name"],
+             what=f"No pude cambiar el inicio automático de {vm['name']}")
+    notify(f"{vm['name']} {'va a arrancar' if on == 'on' else 'ya no arranca'} con el equipo")
+
+
+# Lo que el panel GTK ejecuta con --do (las confirmaciones las pide el panel)
+ACTIONS = {
+    "open": lambda vm, *_: open_vm(vm),
+    "console": lambda vm, *_: console(vm),
+    "start-min": lambda vm, *_: power_on(vm),
+    "ssh": lambda vm, *_: ssh(vm),
+    "send-key": lambda vm, *_: send_key(vm),
+    "copy-ip": lambda vm, *_: copy_ip(vm),
+    "shutdown": simple("shutdown", "Apagándose", "apagar"),
+    "reboot": simple("reboot", "Reiniciándose", "reiniciar"),
+    "suspend": simple("suspend", "Pausada", "pausar"),
+    "resume": lambda vm, *_: power_on(vm),
+    "destroy": simple("destroy", "Apagada a la fuerza", "apagar"),
+    "details": lambda vm, *_: vm_window(vm["name"], "editor"),
+    "snapshot-create": snapshot_create,
+    "snapshot-revert": snapshot_revert,
+    "snapshot-delete": snapshot_delete,
+    "autostart": autostart,
+}
+
+
+def panel(vms, name=None):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        import wofi_virt_panel
+    except (ImportError, ValueError) as e:
+        die(f"El panel necesita PySide6 (python3-pyside6.qtwidgets): {e}")
+    wofi_virt_panel.run(sys.modules[__name__], vms, name)
 
 
 def main():
     args = sys.argv[1:]
     arg = args[0] if args else ""
-    if arg not in ("", "--panel", "--console", "--ssh", "--list") or \
-            (arg in ("--console", "--ssh") and len(args) < 2):
+    need = {"--console": 2, "--ssh": 2, "--open": 2, "--do": 3, "--watch": 2}
+    if arg not in ("", "--panel", "--list", *need) or len(args) < need.get(arg, 0) or \
+            (arg == "--do" and args[1] not in ACTIONS):
         sys.exit(__doc__)
+    if arg == "--watch":
+        return watch({"name": args[1]})  # sin cargar todas: corre en segundo plano
     vms = load_vms()
     if arg == "--list":
         return print("\n".join(f"{OS_NAME[v['os']]:8} {label(v)}" for v in vms))
-    if arg in ("--console", "--ssh"):
-        return (console if arg == "--console" else ssh)(find(vms, args[1]))
+    if arg in ("--console", "--ssh", "--open"):
+        return {"--console": console, "--ssh": ssh, "--open": open_vm}[arg](find(vms, args[1]))
+    if arg == "--do":
+        return ACTIONS[args[1]](find(vms, args[2]), *args[3:])
     if arg == "--panel":
-        vm = find(vms, args[1]) if len(args) > 1 else pick(vms, "panel de control > ")
-        return vm and panel(vm)
+        return panel(vms, args[1] if len(args) > 1 else None)
 
     choice = pick(vms, "vm > ", (PANEL, MANAGER))
     if choice == PANEL:
-        vm = pick(vms, "panel de control > ")
-        return vm and panel(vm)
+        return panel(vms)
     if choice == MANAGER:
         return manager()
     if choice:
-        console(choice)
+        open_vm(choice)
 
 
 if __name__ == "__main__":
