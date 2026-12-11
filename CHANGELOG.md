@@ -2,9 +2,12 @@
 
 Las versiones se llaman `wv-AAAAMM-vN.N.N` (año, mes y versión).
 
-## Sin publicar
+## wv-202612-v3.0.0
 
 - **El botón SSH pasa al grupo SSH:** sale de Acciones y va en la pestaña General, que queda en dos columnas iguales: a la izquierda usuario, consola y espera; a la derecha un botón **SSH** grande. Solo aparece con la VM prendida.
+- **Botones propios por SSH (VMs Linux):** en Config, el grupo «Botones por SSH» arma una lista de comandos, cada uno con sus casillas **sudo** y **Cerrar TTY** (desmarcada: la salida queda a la vista hasta una tecla; marcada: la pestaña se cierra sola al terminar bien, y si falla queda el error); se agregan los que quieras y se sacan con la papelera. Salen en Extras, en la fila «Por SSH», junto a Apagar y Reiniciar (TTY), en filas de tres, y corren igual que el Comando: en kitty, con la salida a la vista y solo con la clave andando. El `sudo` se agrega solo si el usuario del SSH no es root. En el config van como `BUTTON.<n>=sudo,close|comando` (las marcas que tenga; ninguna: `BUTTON.<n>=|comando`), y por línea de comandos: `wofi-virt --do ssh-custom vm <n>`.
+- **`clear` antes del SSH:** la sesión, Comando, Apagar / Reiniciar por TTY, los botones propios y «Enviar clave SSH» limpian la pantalla de la pestaña de kitty antes de correr el `ssh`.
+- **Logs:** dos archivos en la raíz del repo (fuera de git, `*.log` en `.gitignore`): `ssh.log`, con cada línea de comando que va por SSH (sesión, Comando, Apagar / Reiniciar por TTY y botones propios), la VM y, al terminar, su código de salida; y `wofi-virt.log`, el general, con las acciones, los avisos y los errores. Guardan un día: cada vez que se escribe se descarta lo más viejo. Se cambia en Config → Logs (`LOG_DAYS`; 0: sin logs).
 
 ## wv-202612-v2.4.0
 

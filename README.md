@@ -28,7 +28,7 @@ Tus máquinas virtuales de [libvirt](https://libvirt.org) a un atajo de teclado 
   - **Acciones** según el estado: iniciar (con virt-manager al frente o minimizado), abrir en virt-manager, copiar la IP y detalles en virt-manager.
   - **Red y arranque:** la IP (fija: la IP sola; si no, la que tiene ahora con «(dhcp)»; si escribís una IP sin «(dhcp)», queda fija, y si lo vaciás, vuelve a automática; no acepta localhost ni IPs de esta PC), «Buscar en la red» (la encuentra por la MAC de su placa de red virtual) y si se inicia al arrancar el equipo.
   - **Al abrirla:** checkboxes para elegir qué se abre por defecto: virt-manager al frente (si no, minimizado) y el SSH en [kitty](https://sw.kovidgoyal.net/kitty/). Y si, al apagarse la VM, se cierran su consola y su pestaña de SSH (por defecto, sí).
-  - **SSH:** un grupo que se activa o desactiva por VM (por defecto activado, salvo en Windows; desactivado, esa VM no ofrece SSH en ningún lado), con dos pestañas. **General**, en dos columnas: a la izquierda el usuario, la consola con la que entra (la de la VM, bash, sh o ash) y la espera al iniciarla (si no, la global); a la derecha, con la VM prendida, un botón **SSH** grande que lo abre en kitty. **Extras** (Linux y macOS): **Enviar clave SSH** (corre `ssh-copy-id` en kitty: pide la contraseña una vez; si no tenés clave, primero la crea; en macOS hace falta el Ingreso remoto activado) y **Comprobar**, que se ven mientras la clave no entra; con la clave andando, en su lugar, **Comando** (corre lo que escribas por SSH en kitty y deja la salida a la vista) y **Apagar (TTY)** / **Reiniciar (TTY)** (`poweroff` / `reboot` desde adentro, `shutdown -h` / `-r` en macOS, con `sudo` si el usuario no es root). Solo con la clave: nunca quedan pidiendo la contraseña del SSH. Si la clave entra, el encabezado lo dice junto a la IP: «✓ entra sin contraseña».
+  - **SSH:** un grupo que se activa o desactiva por VM (por defecto activado, salvo en Windows; desactivado, esa VM no ofrece SSH en ningún lado), con dos pestañas. **General**, en dos columnas: a la izquierda el usuario, la consola con la que entra (la de la VM, bash, sh o ash) y la espera al iniciarla (si no, la global); a la derecha, con la VM prendida, un botón **SSH** grande que lo abre en kitty. **Extras** (Linux y macOS): **Enviar clave SSH** (corre `ssh-copy-id` en kitty: pide la contraseña una vez; si no tenés clave, primero la crea; en macOS hace falta el Ingreso remoto activado) y **Comprobar**, que se ven mientras la clave no entra; con la clave andando, en su lugar, **Comando** (corre lo que escribas por SSH en kitty y deja la salida a la vista) y **Apagar (TTY)** / **Reiniciar (TTY)** (`poweroff` / `reboot` desde adentro, `shutdown -h` / `-r` en macOS, con `sudo` si el usuario no es root); en las VMs Linux, a su lado, los **botones propios** que armes en Config (un comando cada uno, con o sin `sudo`, y con **Cerrar TTY** la pestaña se cierra sola al terminar bien). Solo con la clave: nunca quedan pidiendo la contraseña del SSH. Si la clave entra, el encabezado lo dice junto a la IP: «✓ entra sin contraseña».
   - **Snapshots:** crear, volver a uno y borrar (con confirmación).
 
   <p align="center">
@@ -37,7 +37,7 @@ Tus máquinas virtuales de [libvirt](https://libvirt.org) a un atajo de teclado 
   </p>
   <p align="center">
     <img src="docs/panel-sin-clave.png" width="49%" alt="La misma VM con la clave sin instalar: el encabezado dice «✗ pide contraseña: enviá la clave (Extras)» y la pestaña Extras muestra Enviar clave SSH, Comprobar y la nota de cuándo aparecen el comando y apagar / reiniciar">
-    <img src="docs/panel-extras.png" width="49%" alt="La misma VM en la pestaña Extras del grupo SSH, con la clave andando: el campo Comando con Enviar, y Apagar (TTY) y Reiniciar (TTY)">
+    <img src="docs/panel-extras.png" width="49%" alt="La misma VM en la pestaña Extras del grupo SSH, con la clave andando: el campo Comando con Enviar, y en la fila Por SSH Apagar (TTY), Reiniciar (TTY) y cuatro botones propios (apt update && apt upgrade, uptime, df -h, systemctl restart nginx)">
   </p>
   <p align="center">
     <img src="docs/panel-apagada.png" width="49%" alt="Una VM apagada (alpine-www): el botón «Iniciar y abrir» en verde y, en lugar de los botones de energía, las acciones para iniciarla con virt-manager al frente o minimizado">
@@ -45,10 +45,10 @@ Tus máquinas virtuales de [libvirt](https://libvirt.org) a un atajo de teclado 
 
   Si la VM está apagada, el SSH la inicia, espera a que tenga IP y a que atienda el puerto, y recién ahí conecta.
 
-  En **Config** están todas las opciones globales (las de la tabla de [Configuración](#configuración)), agrupadas, con **Predeterminados / Restablecer / Aplicar** como en Preferencias del sistema: se guardan en el config sin tocar tus comentarios. Si una opción la pisa una variable `WOFI_VIRT_*`, aparece deshabilitada. **Acerca de** es como el de las aplicaciones de KDE: versión, autor, componentes (con sus versiones) y licencia.
+  En **Config** están todas las opciones globales (las de la tabla de [Configuración](#configuración)), agrupadas, con **Predeterminados / Restablecer / Aplicar** como en Preferencias del sistema: se guardan en el config sin tocar tus comentarios. Si una opción la pisa una variable `WOFI_VIRT_*`, aparece deshabilitada. Al final, **Botones por SSH**: la lista de botones propios (comando y casillas **sudo** y **Cerrar TTY**, desmarcada por defecto; «Agregar botón» suma uno y la papelera lo saca), que se guardan como `BUTTON.<n>` y salen en la fila «Por SSH» de las VMs Linux. **Acerca de** es como el de las aplicaciones de KDE: versión, autor, componentes (con sus versiones) y licencia.
 
   <p align="center">
-    <img src="docs/config.png" width="49%" alt="Pestaña Config: opciones globales agrupadas en Conexión, Menú, Terminal y SSH, con los botones Restablecer, Predeterminados y Aplicar">
+    <img src="docs/config.png" width="49%" alt="Pestaña Config: opciones globales agrupadas en Conexión, Menú, Terminal, SSH y Botones por SSH (cada comando con sus casillas sudo y Cerrar TTY, papelera y «Agregar botón»), con los botones Restablecer, Predeterminados y Aplicar">
     <img src="docs/about.png" width="49%" alt="Pestaña Acerca de: ícono, nombre wofi-virt, versión, descripción y las sub-pestañas Acerca de, Autor, Componentes y Licencia">
   </p>
 
@@ -90,7 +90,7 @@ El SSH se abre en una pestaña de la kitty abierta con el socket de control remo
 | `wofi-virt --open vm` | Lo mismo que elegirla en el menú |
 | `wofi-virt --console vm` | La inicia si hace falta y la abre en virt-manager |
 | `wofi-virt --ssh vm` | SSH a la VM, iniciándola si hace falta |
-| `wofi-virt --do acción vm [arg]` | Una acción del panel: `ssh-cmd vm 'uptime'`, `ssh-poweroff`, `ssh-reboot`, `shutdown`, `snapshot-create`, `copy-ip`… |
+| `wofi-virt --do acción vm [arg]` | Una acción del panel: `ssh-cmd vm 'uptime'`, `ssh-custom vm 2`, `ssh-poweroff`, `ssh-reboot`, `shutdown`, `snapshot-create`, `copy-ip`… |
 | `wofi-virt --list` | Imprime la lista, sin wofi |
 
 ## Configuración
@@ -115,6 +115,15 @@ En `~/.config/wofi-virt/config` ([ejemplo](config.example)). Cada opción se pue
 | `SHELL.<vm>` | la de la VM | Consola del SSH: `bash`, `sh` o `ash` (entra con `ssh -t … 'exec <consola> -l'`) |
 | `WAIT.<vm>` | `BOOT_WAIT` | Espera al iniciar esa VM para SSH, en segundos |
 | `BOOT_WAIT` | `90` | Segundos que espera la IP y el puerto al iniciar una VM para SSH |
+| `BUTTON.<n>` | — | Botón propio de la fila «Por SSH» (VMs Linux): `sudo,close\|comando`, con las marcas que tenga (se arma en Config) |
+| `LOG_DAYS` | `1` | Días que guardan los logs `ssh.log` y `wofi-virt.log` (en la raíz del repo, fuera de git); `0`: sin logs |
+
+**Logs**, en la raíz del repo (`*.log` está en `.gitignore`):
+
+- `ssh.log`: cada línea de comando que va por SSH (la sesión, Comando, Apagar / Reiniciar por TTY y los botones propios), con la VM, y al terminar su código de salida.
+- `wofi-virt.log`: lo general: cada acción (`--do`, `--ssh`, `--open`, el menú), los avisos y los errores.
+
+Cada vez que se escribe, se descarta lo que tenga más de `LOG_DAYS` días.
 
 La IP sale, en este orden, de:
 

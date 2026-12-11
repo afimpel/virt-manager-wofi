@@ -49,5 +49,17 @@ SSH_KEY=
 # Espera al iniciarla para SSH, en segundos (si no está, BOOT_WAIT)
 #WAIT.win11=180
 
+# Botones propios de la fila «Por SSH» (pestaña Extras, solo VMs Linux), en orden: el
+# comando, con las marcas delante del «|»: sudo (se omite si el usuario del SSH es root) y
+# close (Cerrar TTY: la pestaña se cierra sola al terminar bien; si falla, queda el error).
+# Se arman en el panel: Config → Botones por SSH.
+#BUTTON.1=sudo|apt update && apt upgrade -y
+#BUTTON.2=close|uptime
+#BUTTON.3=|df -h
+
+# Logs en la raíz del repo (ssh.log y wofi-virt.log, fuera de git): cuántos días guardan
+# (lo más viejo se descarta al escribir). 0: sin logs.
+LOG_DAYS=1
+
 # Segundos que espera, al iniciar una VM para SSH, a que tenga IP y atienda el puerto
 BOOT_WAIT=90

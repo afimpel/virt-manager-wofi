@@ -121,6 +121,7 @@ class Base(unittest.TestCase):
         self.env = {"HOME": str(self.home), "LANG": "C.UTF-8", "WOFI_VIRT_BOOT_WAIT": "0",
                     "XDG_RUNTIME_DIR": str(self.home),
                     "WOFI_VIRT_NO_WATCH": "1",
+                    "WOFI_VIRT_LOG_DIR": str(self.home / "logs"),  # no en el repo
                     "PATH": f"{self.home}/fake:{os.environ['PATH']}"}
 
     def fake(self, name, body):
@@ -493,6 +494,52 @@ class TestSshCommands(Base):
         self.assertTrue(kitty[0].endswith("-t admin@192.168.122.30 sudo shutdown -h now"), kitty[0])
         self.assertTrue(kitty[1].endswith("-t admin@192.168.122.30 sudo shutdown -r now"), kitty[1])
 
+    def custom(self, *lines):
+        conf = self.home / ".config/wofi-virt/config"
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        conf.write_text("".join(f"{x}\n" for x in lines))
+        data = json.loads(json.dumps(VMS))
+        data["debian13"].update(state="running", ip="192.168.122.10")
+        self.vms(data)
+
+    def test_custom_buttons(self):
+        """BUTTON.<n>=sudo|comando: sudo solo si el usuario no es root; en orden numérico."""
+        self.custom("BUTTON.10=close|df -h", "BUTTON.2=sudo|apt update", "BUTTON.1=|uptime")
+        self.app("--do", "ssh-custom", "debian13", "1", WOFI_VIRT_SSH_USER="admin")
+        self.app("--do", "ssh-custom", "debian13", "2", WOFI_VIRT_SSH_USER="admin")
+        self.app("--do", "ssh-custom", "debian13", "2", WOFI_VIRT_SSH_USER="root")
+        self.app("--do", "ssh-custom", "debian13", "3", WOFI_VIRT_SSH_USER="root")
+        kitty = self.calls("kitty")
+        self.assertTrue(kitty[0].endswith("-t admin@192.168.122.10 uptime"), kitty[0])
+        self.assertTrue(kitty[1].endswith("-t admin@192.168.122.10 sudo apt update"), kitty[1])
+        self.assertTrue(kitty[2].endswith("-t root@192.168.122.10 apt update"), kitty[2])
+        self.assertTrue(kitty[3].endswith("-t root@192.168.122.10 df -h"), kitty[3])
+        self.assertIn("[código", kitty[0])  # la salida queda a la vista
+        self.assertIn("Falló (código", kitty[3])  # Cerrar TTY: solo queda si falla
+        self.assertNotIn("[código", kitty[3])
+
+    def test_custom_button_bad_number_and_not_linux(self):
+        self.custom("BUTTON.1=|uptime")
+        self.app("--do", "ssh-custom", "debian13", "5", code=1)
+        self.assertIn("No hay un botón propio número 5", self.calls("notify-send")[-1])
+        self.ssh_on("win7ee")
+        self.app("--do", "ssh-custom", "win7ee", "1", code=1)
+        self.assertIn("para VMs Linux", self.calls("notify-send")[-1])
+        self.assertFalse(self.calls("kitty"))
+
+    def test_custom_buttons_parse_and_save(self):
+        code = ("import importlib.util as u, sys; s = u.spec_from_file_location('wv', sys.argv[1]); "
+                "m = u.module_from_spec(s); s.loader.exec_module(m)\n"
+                "m.VM_OPTS['BUTTON'].update({'1': 'ls | wc -l', '2': 'sudo|a|b', '3': '|  ', '4': 'close,sudo|x'})\n"
+                "assert m.custom_buttons() == [('ls | wc -l', False, False), ('a|b', True, False),"
+                " ('x', True, True)], m.custom_buttons()\n"
+                "m.save_custom_buttons([('uptime', False, True), ('', True, False), ('apt update', True, True)])\n"
+                "assert m.custom_buttons() == [('uptime', False, True), ('apt update', True, True)]\n"
+                "assert 'BUTTON.2=sudo,close|apt update' in m.CONFIG.read_text()\n"
+                "m.save_custom_buttons([('free -h', False, False)])\n"
+                "t = m.CONFIG.read_text(); assert t == 'BUTTON.1=|free -h\\n', repr(t)\n")
+        self.run_py(code)
+
     def test_vm_off_refused(self):
         self.app("--do", "ssh-cmd", "debian13", "uptime", WOFI_VIRT_SSH_USER="root", code=1)
         self.assertIn("no está corriendo", self.calls("notify-send")[-1])
@@ -508,7 +555,72 @@ class TestSshCommands(Base):
                 "out = run(m.CMD_WRAP, 3); assert 'hola' in out and '[código 3]' in out, out\n"
                 "assert 'No se pudo' not in run(m.POWER_WRAP, 0)\n"
                 "assert 'No se pudo' not in run(m.POWER_WRAP, 255)  # la VM cortó al apagarse\n"
-                "assert 'No se pudo (código 1)' in run(m.POWER_WRAP, 1)\n")
+                "assert 'No se pudo (código 1)' in run(m.POWER_WRAP, 1)\n"
+                "assert run(m.CLOSE_WRAP, 0) == 'hola\\n'  # Cerrar TTY: sale sin esperar\n"
+                "assert 'Falló (código 2)' in run(m.CLOSE_WRAP, 2)\n")
+        self.run_py(code)
+
+    def test_clear_before_ssh(self):
+        """Toda pestaña de SSH hace clear antes de correr el ssh."""
+        code = ("import importlib.util as u, subprocess, sys; s = u.spec_from_file_location('wv', sys.argv[1]); "
+                "m = u.module_from_spec(s); s.loader.exec_module(m)\n"
+                "got = []\n"
+                "m.kitty = lambda *a: got.append(a) or type('R', (), {'returncode': 0})()\n"
+                "m.in_kitty('comando vm1', 'sh', '-c', 'echo hola; exit 0', vm='vm1', wrap=m.CLOSE_WRAP)\n"
+                "script = got[0][got[0].index('-ic') + 1]\n"
+                "assert script.startswith('clear; '), script\n"
+                "out = subprocess.run(['bash', '-c', script, 'bash', 'sh', '-c', 'echo hola; exit 0'],"
+                " env={'TERM': 'dumb', 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True).stdout\n"
+                "assert out == 'hola\\n', repr(out)  # clear sin terminal no imprime nada\n")
+        self.run_py(code)
+
+
+class TestLogs(Base):
+    """ssh.log (cada comando por SSH y su código) y wofi-virt.log (lo general), con LOG_DAYS."""
+    def logs(self):
+        d = self.home / "logs"
+        return [(d / n).read_text() if (d / n).exists() else None for n in ("ssh.log", "wofi-virt.log")]
+
+    def test_ssh_and_general(self):
+        self.ssh_on("win7ee")
+        self.app("--do", "ssh-cmd", "win7ee", "df -h /", WOFI_VIRT_SSH_USER="root")
+        ssh_log, main_log = self.logs()
+        self.assertRegex(ssh_log, r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d  \[win7ee\] comando: ssh .*"
+                                  r"-t root@192\.168\.122\.20 'df -h /'\n$")
+        self.assertIn("wofi-virt --do ssh-cmd win7ee 'df -h /'", main_log)
+        self.assertIn("ssh.log", self.calls("kitty")[0])  # el código lo anota la pestaña
+
+    def test_errors_go_to_general(self):
+        self.app("--do", "ssh-cmd", "debian13", "uptime", code=1)
+        self.assertIn("ERROR debian13 no está corriendo", self.logs()[1])
+        self.assertIsNone(self.logs()[0])
+
+    def test_old_lines_dropped(self):
+        d = self.home / "logs"
+        d.mkdir(parents=True)
+        (d / "wofi-virt.log").write_text("2020-01-01 00:00:00  viejo\n")
+        self.app("--do", "start-min", "debian13")
+        main_log = self.logs()[1]
+        self.assertNotIn("viejo", main_log)
+        self.assertIn("start-min debian13", main_log)
+
+    def test_zero_days_no_logs(self):
+        self.ssh_on("win7ee")
+        self.app("--do", "ssh-cmd", "win7ee", "uptime", WOFI_VIRT_LOG_DAYS="0")
+        self.assertEqual(self.logs(), [None, None])
+        self.assertNotIn("ssh.log", self.calls("kitty")[0])
+
+    def test_exit_code_logged_by_bash(self):
+        code = ("import importlib.util as u, subprocess, sys; s = u.spec_from_file_location('wv', sys.argv[1]); "
+                "m = u.module_from_spec(s); s.loader.exec_module(m)\n"
+                "got = []\n"
+                "m.kitty = lambda *a: got.append(a) or type('R', (), {'returncode': 0})()\n"
+                "m.in_kitty('comando vm1', 'ssh', 'x', vm='vm1', wrap=m.CMD_WRAP)\n"
+                "script = got[0][got[0].index('-ic') + 1]\n"
+                "subprocess.run(['bash', '-c', script, 'bash', 'sh', '-c', 'exit 3'], input='x', text=True,"
+                " capture_output=True)\n"
+                "text = m.SSH_LOG.read_text()\n"
+                "assert '[vm1] comando: ssh x' in text and '[vm1] comando fin: código 3' in text, text\n")
         self.run_py(code)
 
 
@@ -828,8 +940,30 @@ about = win.tabs.widget(2)
 from PySide6.QtWidgets import QLabel
 assert any(l.text() == 'Versión ' + open(os.path.join(os.path.dirname(sys.argv[1]), '..', 'VERSION')).read().strip()
            for l in about.findChildren(QLabel)), 'sin versión'
+from PySide6.QtWidgets import QCheckBox as _CB
+cfg.set_buttons([])
+cfg.add_button_row('uptime', False, True); cfg.add_button_row('apt update && apt upgrade -y', True)
+cfg.add_button_row('   ', True); cfg.changed()  # la vacía no cuenta
+assert cfg.buttons.button(P.QDialogButtonBox.Apply).isEnabled()
+cfg.apply()
+assert wv.custom_buttons() == [('uptime', False, True), ('apt update && apt upgrade -y', True, False)]
+assert not cfg.buttons.button(P.QDialogButtonBox.Apply).isEnabled()
+def extras_texts():
+    return [b.text() for b in win.ssh_tabs.widget(1).findChildren(_PB) if b.text()]
+select('debian13'); win.current['state'] = 'running'; win.show_vm(win.current); win.show_key(True)
+assert extras_texts()[-2:] == ['uptime', 'apt update &&&& apt upg…'], extras_texts()  # & escapado
+tip = [b.toolTip() for b in win.ssh_tabs.widget(1).findChildren(_PB) if b.text() == 'uptime'][0]
+assert tip.startswith('uptime por SSH; la pestaña se cierra'), tip
+win.current['state'] = 'off'
+win.current['state'] = 'running'; win.current['os'] = 'macos'; win.show_vm(win.current); win.show_key(True)
+assert 'uptime' not in extras_texts(), 'solo en VMs Linux'
+win.current['os'] = 'linux'; win.current['state'] = 'off'
 win.tabs.setCurrentIndex(0); select('debian13')
-win.current['state'] = 'running'; win.show_vm(win.current); win.show_key(False)  # botones + encabezado largo
+win.current['state'] = 'running'; win.show_vm(win.current); win.show_key(True)  # con los botones propios
+win.scroll.widget().layout().activate()
+w = win.scroll.widget().minimumSizeHint().width()
+assert w <= 700, f'con los botones propios el detalle pide {w} px'
+win.show_key(False)  # botones + encabezado largo
 win.scroll.widget().layout().activate()
 w = win.scroll.widget().minimumSizeHint().width()
 assert w <= 700, f'el detalle pide {w} px: con fuentes más grandes aparece el scroll horizontal y se corta'
@@ -845,6 +979,8 @@ assert w <= 700, f'el detalle pide {w} px: con fuentes más grandes aparece el s
         self.assertIn("USE_SSH.win7ee=yes\n", conf)
         self.assertIn("SHELL.debian13=ash\n", conf)
         self.assertIn("WAIT.debian13=25\n", conf)
+        self.assertIn("BUTTON.1=close|uptime\n", conf)
+        self.assertIn("BUTTON.2=sudo|apt update && apt upgrade -y\n", conf)
 
     def test_grows_with_many_vms(self):
         """En una pantalla 4K falsa: con pocas VMs queda en 960 de alto; con 40 se estira

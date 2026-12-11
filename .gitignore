@@ -1,4 +1,6 @@
 __pycache__/
+# Logs (ssh.log, wofi-virt.log): quedan en la raíz, fuera de git
+*.log
 *.pyc
 # Informes generados y paquetes
 informe-*.pdf

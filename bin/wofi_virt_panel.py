@@ -474,8 +474,9 @@ class Panel(QMainWindow):
             form.addRow("Comando:", cmd_box)
 
             power_box = QWidget()
-            power_row = QHBoxLayout(power_box)
+            power_row = QGridLayout(power_box)  # 3 por fila: con muchos propios, no ensancha
             power_row.setContentsMargins(0, 0, 0, 0)
+            power_btns = []
             off = QPushButton(icon("system-shutdown"), "Apagar (TTY)")
             off.setToolTip(f"{wv.power_command(vm, 'poweroff')} por SSH, desde adentro de la VM")
             off.clicked.connect(lambda: self.confirm(
@@ -485,9 +486,22 @@ class Panel(QMainWindow):
             boot = QPushButton(icon("system-reboot"), "Reiniciar (TTY)")
             boot.setToolTip(f"{wv.power_command(vm, 'reboot')} por SSH, desde adentro de la VM")
             boot.clicked.connect(lambda: self.do("ssh-reboot", vm))
-            power_row.addWidget(off)
-            power_row.addWidget(boot)
-            power_row.addStretch(1)
+            power_btns += [off, boot]
+            if vm["os"] == "linux":  # los botones propios (Config → Botones por SSH)
+                for n, (command, sudo, close) in enumerate(wv.custom_buttons(), 1):
+                    b = QPushButton(icon("object-locked", "dialog-password") if sudo else
+                                    icon("system-run", "utilities-terminal"),
+                                    short(command).replace("&", "&&"))  # & no es atajo
+                    full = wv.with_sudo(vm, command) if sudo else command
+                    b.setToolTip(f"{full} por SSH; " + ("la pestaña se cierra al terminar "
+                                 "(si falla, queda el error)" if close else
+                                 "la salida queda a la vista"))
+                    b.clicked.connect(lambda _=False, n=n: self.do("ssh-custom", vm, str(n)))
+                    power_btns.append(b)
+            for i, b in enumerate(power_btns):
+                power_row.addWidget(b, i // 3, i % 3)
+            for c in range(3):
+                power_row.setColumnStretch(c, 1)
             form.addRow("Por SSH:", power_box)
             hint = dim("El comando y apagar / reiniciar por SSH aparecen cuando la clave "
                        "entra sin contraseña (lo dice arriba, junto a la IP).")
@@ -627,6 +641,11 @@ def big_title(text, scale=1.6):
     return lbl
 
 
+def short(text, width=22):
+    """El texto de un botón propio: el comando, cortado si es largo."""
+    return text if len(text) <= width else text[:width - 1] + "…"
+
+
 def dim(text, wrap=True):
     lbl = QLabel(text, wordWrap=wrap)
     lbl.setEnabled(False)  # gris, como los textos de ayuda de Plasma
@@ -659,6 +678,11 @@ FIELDS = [
         ("BOOT_WAIT", "Espera al iniciar para SSH:", "spin", (0, 600, " s"),
          "Cuánto espera a que la VM tenga IP y atienda el puerto"),
     ]),
+    ("Logs", [
+        ("LOG_DAYS", "Guardar los logs:", "spin", (0, 365, " días"),
+         "En {LOG_DIR}: ssh.log (cada comando por SSH y su código) y "
+         "wofi-virt.log (acciones, avisos y errores). 0: sin logs."),
+    ]),
 ]
 
 
@@ -680,6 +704,7 @@ class ConfigPage(QWidget):
             form = QFormLayout(box)
             form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
             for key, text, kind, extra, help_ in fields:
+                help_ = help_.replace("{LOG_DIR}", str(wv.LOG_DIR).replace(str(wv.HOME), "~", 1))
                 w = self.make(key, kind, extra)
                 if help_:
                     w.setToolTip(help_)
@@ -690,6 +715,7 @@ class ConfigPage(QWidget):
                 if help_:
                     form.addRow("", dim(help_, wrap=False))
             lay.addWidget(box)
+        lay.addWidget(self.make_buttons())
         lay.addStretch(1)
         scroll.setWidget(page)
         outer.addWidget(scroll)
@@ -700,7 +726,7 @@ class ConfigPage(QWidget):
         self.buttons.button(QDialogButtonBox.Reset).setText("Restablecer")
         self.buttons.button(QDialogButtonBox.Apply).setText("Aplicar")
         self.buttons.button(QDialogButtonBox.RestoreDefaults).clicked.connect(
-            lambda: self.load(self.wv.DEFAULTS))
+            lambda: self.load(self.wv.DEFAULTS, []))
         self.buttons.button(QDialogButtonBox.Reset).clicked.connect(lambda: self.load(self.wv.CONF))
         self.buttons.button(QDialogButtonBox.Apply).clicked.connect(self.apply)
         outer.addWidget(self.buttons)
@@ -720,6 +746,10 @@ class ConfigPage(QWidget):
             lo, hi, suffix = extra
             w = QSpinBox(minimum=lo, maximum=hi, suffix=suffix)
             w.valueChanged.connect(self.changed)
+            if suffix == " días":  # 1 día, 0: sin logs
+                w.setSpecialValueText("sin logs")
+                w.plural = lambda v, w=w: w.setSuffix(" día" if v == 1 else " días")
+                w.valueChanged.connect(w.plural)
         elif kind == "file":
             w = QWidget()
             row = QHBoxLayout(w)
@@ -739,6 +769,65 @@ class ConfigPage(QWidget):
         w.kind = kind
         self.widgets[key] = w
         return w
+
+    def make_buttons(self):
+        """Botones por SSH propios: un comando y si va con sudo; se agregan los que quieras
+        y salen en la fila «Por SSH» de las VMs Linux (cuando la clave entra)."""
+        box = QGroupBox("Botones por SSH (VMs Linux)")
+        lay = QVBoxLayout(box)
+        self.button_rows = QVBoxLayout()
+        self.button_rows.setContentsMargins(0, 0, 0, 0)
+        lay.addLayout(self.button_rows)
+        row = QHBoxLayout()
+        add = QPushButton(icon("list-add"), "Agregar botón")
+        add.clicked.connect(lambda: (self.add_button_row("", False).setFocus(), self.changed()))
+        row.addWidget(add)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addWidget(dim("Salen en la pestaña VM → SSH → Extras, fila «Por SSH», junto a "
+                          "Apagar y Reiniciar. sudo: se agrega si el usuario no es root. Cerrar TTY: la "
+                          "pestaña de kitty se cierra al terminar (si falla, queda el error)."))
+        return box
+
+    def add_button_row(self, command, sudo, close=False):
+        w = QWidget()
+        row = QHBoxLayout(w)
+        row.setContentsMargins(0, 0, 0, 0)
+        w.line = QLineEdit(command)
+        w.line.setClearButtonEnabled(True)
+        w.line.setPlaceholderText("comando, p. ej. apt update && apt upgrade -y")
+        w.line.textChanged.connect(self.changed)
+        w.sudo = QCheckBox("sudo")
+        w.sudo.setChecked(sudo)
+        w.sudo.toggled.connect(self.changed)
+        w.close = QCheckBox("Cerrar TTY")
+        w.close.setChecked(close)
+        w.close.setToolTip("Al terminar bien, cierra la pestaña de kitty (si falla, queda el error)")
+        w.close.toggled.connect(self.changed)
+        drop = QPushButton(icon("edit-delete", "list-remove"), "")
+        drop.setToolTip("Sacar este botón")
+        drop.clicked.connect(lambda: (w.setParent(None), w.deleteLater(), self.changed()))
+        row.addWidget(w.line, 1)
+        row.addWidget(w.sudo)
+        row.addWidget(w.close)
+        row.addWidget(drop)
+        self.button_rows.addWidget(w)
+        return w.line
+
+    def buttons_now(self):
+        """Lo que hay escrito ahora en la lista (sin las filas vacías)."""
+        rows = (self.button_rows.itemAt(i).widget() for i in range(self.button_rows.count()))
+        return [(w.line.text().strip(), w.sudo.isChecked(), w.close.isChecked()) for w in rows
+                if w is not None and w.parent() is not None and w.line.text().strip()]
+
+    def set_buttons(self, buttons):
+        while self.button_rows.count():
+            w = self.button_rows.takeAt(0).widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        for button in buttons:
+            self.add_button_row(*button)
 
     def pick_key(self, line):
         path, _ = QFileDialog.getOpenFileName(self, "Clave pública SSH",
@@ -778,10 +867,13 @@ class ConfigPage(QWidget):
         else:
             w.setText(value)
         w.blockSignals(False)
+        if hasattr(w, "plural"):  # set() no avisa: el sufijo, a mano
+            w.plural(w.value())
 
-    def load(self, values):
+    def load(self, values, buttons=None):
         for key in self.widgets:
             self.set(key, values.get(key, self.wv.DEFAULTS[key]))
+        self.set_buttons(self.wv.custom_buttons() if buttons is None else buttons)
         self.changed()
 
     def pending(self):
@@ -789,15 +881,20 @@ class ConfigPage(QWidget):
                 if self.widgets[k].isEnabled() and self.get(k) != self.wv.CONF.get(k, "")}
 
     def changed(self, *_):
-        dirty = bool(self.pending())
+        if not hasattr(self, "buttons"):  # todavía armando la página
+            return
+        dirty = bool(self.pending()) or self.buttons_now() != self.wv.custom_buttons()
         self.buttons.button(QDialogButtonBox.Apply).setEnabled(dirty)
         self.buttons.button(QDialogButtonBox.Reset).setEnabled(dirty)
-        defaults = all(self.get(k) == self.wv.DEFAULTS[k] for k in self.widgets)
+        defaults = all(self.get(k) == self.wv.DEFAULTS[k] for k in self.widgets) and \
+            not self.buttons_now()
         self.buttons.button(QDialogButtonBox.RestoreDefaults).setEnabled(not defaults)
 
     def apply(self):
         for key, value in self.pending().items():
             self.wv.save_option(key, value)
+        if self.buttons_now() != self.wv.custom_buttons():
+            self.wv.save_custom_buttons(self.buttons_now())
         self.changed()
         self.applied()
 

@@ -10,7 +10,8 @@
   wofi-virt --open vm     lo mismo que elegirla en el menú
   wofi-virt --do acción vm [arg]
                           una acción del panel (ver ACTIONS); p. ej. ssh-cmd vm 'uptime',
-                          ssh-poweroff vm, ssh-reboot vm, snapshot-create vm
+                          ssh-poweroff vm, ssh-reboot vm, ssh-custom vm 2 (el botón
+                          propio número 2 de la config), snapshot-create vm
   wofi-virt --watch vm    espera a que la VM se apague y cierra su virt-manager y su SSH
                           (lo lanza solo al abrirlas, salvo CLOSE.<vm>=no)
   wofi-virt --list        imprime la lista, sin wofi
@@ -48,15 +49,17 @@ CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "wofi-vir
 DEFAULTS = {"URI": "qemu:///system", "ICONS": "img", "ICON_SIZE": "28",
             "KITTY_SOCKET": "unix:/tmp/mykitty", "OPEN_IN": "tab", "SSH_USER": "",
             "SSH_OPTS": "-o StrictHostKeyChecking=accept-new", "SSH_KEY": "",
-            "BOOT_WAIT": "90"}
+            "BOOT_WAIT": "90", "LOG_DAYS": "1"}
 PER_VM = ("SSH", "OPEN", "IP", "CLOSE", "USE_SSH", "SHELL", "WAIT")  # líneas SSH.<vm>=…, OPEN.<vm>=…, etc. del config
+# BUTTON.<n>=[sudo][,close]|comando: los botones propios de la fila «Por SSH» (VMs Linux)
+LISTS = ("BUTTON",)
 
 
 def read_config():
     """Valores por defecto < archivo (CLAVE=valor) < variables WOFI_VIRT_CLAVE.
     Las líneas SSH.<vm>=…, OPEN.<vm>=…, IP.<vm>=… y CLOSE.<vm>=… van aparte: las opciones
     de cada VM."""
-    conf, per_vm = dict(DEFAULTS), {k: {} for k in PER_VM}
+    conf, per_vm = dict(DEFAULTS), {k: {} for k in PER_VM + LISTS}
     try:
         lines = CONFIG.read_text().splitlines()
     except OSError:
@@ -93,7 +96,7 @@ def write_option(key, value, keep_empty=False):
     if keep and not done:
         out.append(f"{key}={value}")
     CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    CONFIG.write_text("\n".join(out) + "\n")
+    CONFIG.write_text("".join(f"{line}\n" for line in out))
 
 
 def save_vm_option(prefix, vm, value):
@@ -102,6 +105,39 @@ def save_vm_option(prefix, vm, value):
     VM_OPTS[prefix][vm] = value
     if not value:
         VM_OPTS[prefix].pop(vm, None)
+
+
+BUTTON_FLAGS = ("sudo", "close")
+
+
+def custom_buttons():
+    """Los botones propios, en orden: [(comando, sudo, cerrar)]. BUTTON.<n>=sudo,close|comando
+    (las marcas que tenga, o ninguna: BUTTON.<n>=|comando); sin marcas válidas antes del
+    primer «|», todo es el comando."""
+    out = []
+    def order(item):
+        return (0, int(item[0]), "") if item[0].isdigit() else (1, 0, item[0])
+    for _, value in sorted(VM_OPTS["BUTTON"].items(), key=order):
+        head, sep, command = value.partition("|")
+        flags = {f.strip() for f in head.split(",") if f.strip()}
+        if not sep or not flags <= set(BUTTON_FLAGS):
+            flags, command = set(), value
+        if command.strip():
+            out.append((command.strip(), "sudo" in flags, "close" in flags))
+    return out
+
+
+def save_custom_buttons(buttons):
+    """Reescribe todos los BUTTON.<n> con la lista [(comando, sudo, cerrar)] (los vacíos
+    no van)."""
+    for n in list(VM_OPTS["BUTTON"]):
+        write_option(f"BUTTON.{n}", "")
+    VM_OPTS["BUTTON"].clear()
+    for i, (command, *marks) in enumerate((c.strip(), *m) for c, *m in buttons if c.strip()):
+        flags = ",".join(f for f, on in zip(BUTTON_FLAGS, marks) if on)
+        value = f"{flags}|{command}"
+        write_option(f"BUTTON.{i + 1}", value)
+        VM_OPTS["BUTTON"][str(i + 1)] = value
 
 
 def save_option(key, value):
@@ -137,7 +173,47 @@ PANEL = "⚙  Panel de control"
 MANAGER = "▣  Abrir virt-manager"
 
 
+# Logs en la raíz del repo (fuera de git: *.log en .gitignore): ssh.log (cada línea de
+# comando que va por SSH y con qué código terminó) y wofi-virt.log (lo general: acciones,
+# avisos y errores). Cada vez que se escribe se descarta lo que tenga más de LOG_DAYS días;
+# LOG_DAYS=0: sin logs. WOFI_VIRT_LOG_DIR: en otra carpeta (los tests).
+LOG_DIR = Path(os.environ.get("WOFI_VIRT_LOG_DIR") or Path(__file__).resolve().parent.parent)
+SSH_LOG, MAIN_LOG = LOG_DIR / "ssh.log", LOG_DIR / "wofi-virt.log"
+STAMP = "%Y-%m-%d %H:%M:%S"
+
+
+def log_days():
+    try:
+        return max(0.0, float(CONF["LOG_DAYS"]))
+    except ValueError:
+        return 1.0
+
+
+def write_log(path, text):
+    """Agrega «fecha hora  texto» al log y saca las líneas más viejas que LOG_DAYS."""
+    days = log_days()
+    if not days:
+        return
+    cutoff = time.strftime(STAMP, time.localtime(time.time() - days * 86400))
+    try:
+        old = path.read_text().splitlines()
+    except OSError:
+        old = []
+    keep = [line for line in old if line[:19] >= cutoff]
+    keep.append(f"{time.strftime(STAMP)}  {' ⏎ '.join(text.splitlines())}")
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(f"{line}\n" for line in keep))
+    except OSError:
+        pass  # sin log, pero que la acción siga
+
+
+def log(text):
+    write_log(MAIN_LOG, text)
+
+
 def notify(msg, error=False):
+    log(f"{'ERROR ' if error else 'aviso '}{msg}")
     subprocess.run(["notify-send", "Máquinas virtuales", msg, "--app-name=wofi-app",
                     "-t", "10000", f"--icon={'dialog-error' if error else APP_ICON}"],
                    check=False)
@@ -707,6 +783,11 @@ SSH_WRAP = ('s=$SECONDS; "$@"; rc=$?; '
 # Comando por SSH: la salida queda a la vista, con el código, hasta una tecla.
 CMD_WRAP = ('"$@"; rc=$?; printf "\\n\\e[2m[código %s]\\e[0m " "$rc"; '
             'read -rsn1 -p "Tecla para cerrar…"')
+# Botón propio con «Cerrar TTY»: si sale bien, la pestaña se cierra sola; si falla, queda
+# la salida con el código a la vista.
+CLOSE_WRAP = ('"$@"; rc=$?; if (( rc != 0 )); then '
+              'printf "\\n\\e[31mFalló (código %s)\\e[0m\\n" "$rc"; '
+              'read -rsn1 -p "Tecla para cerrar…"; fi')
 # poweroff / reboot por SSH: si sale bien (0, o 255 porque la VM cortó la conexión al
 # apagarse) se cierra; si no (sudo que no anduvo, por ejemplo), queda el error a la vista.
 POWER_WRAP = ('"$@"; rc=$?; if (( rc != 0 && rc != 255 )); then '
@@ -718,6 +799,13 @@ def in_kitty(title, *cmd, vm=None, close_always=False, wrap=None):
     # bash interactivo para tener el PATH y los alias de .bashrc. Si el comando falla,
     # queda el shell abierto con el error a la vista; si sale bien, se cierra.
     script = wrap or (SSH_WRAP if close_always else '"$@" || exec bash -i')
+    script = "clear; " + script  # pantalla limpia antes del ssh
+    if cmd[0] == "ssh" and log_days():  # al ssh.log: la línea y, al terminar, el código
+        who = f"[{vm or '?'}] {title.removesuffix(f' {vm}') if vm else title}"  # [vm] comando
+        write_log(SSH_LOG, f"{who}: {shlex.join(cmd)}")
+        done = (f'printf "%s  %s fin: código %s\\n" "$(date \'+{STAMP}\')" '
+                f'{shlex.quote(who)} "$rc" >> {shlex.quote(str(SSH_LOG))}; ')
+        script = script.replace("rc=$?; ", "rc=$?; " + done, 1)
     cmd = ["bash", "-ic", script, "bash", *cmd]
     mark = ["--var", f"wofi_virt_vm={vm}"] if vm else []  # para cerrarla al apagarse
     if kitty("launch", f"--type={KITTY_TYPE}", "--tab-title", title, *mark, *cmd).returncode:
@@ -788,8 +876,29 @@ POWER_CMD = {"macos": {"poweroff": "shutdown -h now", "reboot": "shutdown -r now
 
 def power_command(vm, what):
     """El comando para apagar / reiniciar desde adentro, según el sistema; sudo si no es root."""
-    command = POWER_CMD.get(vm["os"], {}).get(what, what)
+    return with_sudo(vm, POWER_CMD.get(vm["os"], {}).get(what, what))
+
+
+def with_sudo(vm, command):
     return command if ssh_user(vm) == "root" else f"sudo {command}"
+
+
+def custom_command(vm, n):
+    """El botón propio número n (desde 1): (comando, con sudo delante si lo tiene marcado;
+    si cierra la pestaña al terminar)."""
+    buttons = custom_buttons()
+    try:
+        command, sudo, close = buttons[int(n) - 1]
+    except (ValueError, IndexError):
+        die(f"No hay un botón propio número {n} (hay {len(buttons)})")
+    return (with_sudo(vm, command) if sudo else command), close
+
+
+def ssh_custom(vm, n="", *_):
+    if vm["os"] != "linux":
+        die(f"Los botones propios son para VMs Linux ({vm['name']} es {OS_NAME[vm['os']]})")
+    command, close = custom_command(vm, n)
+    ssh_command(vm, command, "comando", wrap=CLOSE_WRAP if close else CMD_WRAP)
 
 
 def ssh_power(what):
@@ -964,6 +1073,7 @@ ACTIONS = {
     "ssh-cmd": lambda vm, command="", *_: ssh_command(vm, command, "comando"),
     "ssh-poweroff": ssh_power("poweroff"),
     "ssh-reboot": ssh_power("reboot"),
+    "ssh-custom": ssh_custom,
     "copy-ip": lambda vm, *_: copy_ip(vm),
     "shutdown": simple("shutdown", "Apagándose", "apagar"),
     "reboot": simple("reboot", "Reiniciándose", "reiniciar"),
@@ -999,6 +1109,8 @@ def main():
     vms = load_vms()
     if arg == "--list":
         return print("\n".join(f"{OS_NAME[v['os']]:8} {label(v)}" for v in vms))
+    if args and arg != "--panel":
+        log("wofi-virt " + shlex.join(args))
     if arg in ("--console", "--ssh", "--open"):
         return {"--console": console, "--ssh": ssh, "--open": open_vm}[arg](find(vms, args[1]))
     if arg == "--do":
@@ -1012,6 +1124,7 @@ def main():
     if choice == MANAGER:
         return manager()
     if choice:
+        log(f"menú: abrir {choice['name']}")
         open_vm(choice)
 
 
