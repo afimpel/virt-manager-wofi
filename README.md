@@ -10,7 +10,7 @@
 Tus máquinas virtuales de [libvirt](https://libvirt.org) a un atajo de teclado (**Meta+Shift+V**): las elegís en [wofi](https://hg.sr.ht/~scoopta/wofi), cada una con el ícono de su sistema (🐧 Linux, Windows, macOS), y al hacer clic **se inicia y se abre su consola** en [virt-manager](https://virt-manager.org).
 
 <p align="center">
-  <img src="docs/menu.png" alt="Menú de wofi con Panel de control, Abrir virt-manager y siete VMs de ejemplo: dos corriendo con su IP, una pausada y cuatro apagadas, cada una con el ícono de su sistema y, al final, qué abre al elegirla: virt-manager, virt-manager + SSH o SSH + virt-manager minimizado">
+  <img src="docs/menu.png" alt="Menú de wofi con Panel de control, Abrir virt-manager, Masivo por SSH y siete VMs de ejemplo: dos corriendo con su IP, una pausada y cuatro apagadas, cada una con el ícono de su sistema y, al final, qué abre al elegirla: virt-manager, virt-manager + SSH o SSH + virt-manager minimizado">
 </p>
 
 ¿Usás otro menú, otro visor u otra terminal? Con [`prompt.md`](prompt.md), un asistente de IA te arma uno a medida: te pregunta **en qué menú** querés ver las VMs (rofi, fuzzel, fzf…), **con qué abrir su pantalla**, **en qué terminal el SSH** y **cómo abrirlo**.
@@ -21,6 +21,7 @@ Tus máquinas virtuales de [libvirt](https://libvirt.org) a un atajo de teclado 
 - **Nunca sin ventana, nunca suelta:** cada vez que el lanzador inicia o reanuda una VM, su consola queda abierta, siempre maximizada: al frente si la elegiste en el menú, minimizada si la iniciaste para entrar por SSH o con «Iniciar con la consola minimizada» (y al restaurarla aparece maximizada). En KDE Plasma lo hacen una regla de ventana de KWin, que instala `install.sh`, y un script de KWin; en otros escritorios la ventana se abre como venga.
 - **Se reconoce de un vistazo:** pingüino para Linux, ventana para Windows, manzana para macOS y un monitor para el resto (BSD, etc.). Lo saca del id de libosinfo que guarda virt-manager y, si no hay, del nombre de la VM.
 - **Se cierra sola:** al terminar el SSH se cierra su pestaña (si no llegó a conectar, queda el error hasta una tecla), y al apagarse la VM se cierran su consola y su SSH, y también virt-manager si no le queda otra ventana abierta (otra consola, la principal). Lo hace un vigilante liviano, uno por VM, que queda al abrirlas (`wofi-virt --watch vm`).
+- **Masivo por SSH (VMs Linux):** `⇶  Masivo por SSH` en el menú pregunta el comando (uno de tus botones propios, con su sudo, o el que escribas) y en qué VMs: todas las Linux con el SSH activado o una. Van una detrás de la otra, en una sola pestaña de kitty: a cada una la prende si está apagada (sin abrir su ventana), espera el SSH, corre el comando y, si la prendió, la apaga (ACPI) antes de pasar a la siguiente; las que ya corrían quedan prendidas. Si una falla sigue con las demás; si todas salen bien la pestaña se cierra sola, y si no, queda el resumen de las que fallaron hasta una tecla. Para una VM en la terminal donde estás: `wofi-virt --do ssh-batch vm 'comando'` o `ssh-batch vm '' <n>` (el botón propio n).
 - **Estado a la vista:** `●` corriendo (con su IP), `‖` pausada, nada si está apagada. Las que corren van primero.
 - **Panel de control** (`⚙  Panel de control` o `wofi-virt --panel [vm]`): una ventana Qt con el estilo, los colores y los íconos de KDE Plasma, con tres pestañas: **VM**, **Config** y **Acerca de**. Se abre de 1200×960, para que se vea casi todo sin scroll, y si tenés más VMs de las que entran en la lista, se estira hasta que entren todas (como mucho, el alto de la pantalla); en una pantalla de Full HD (1920×1080 lógicos) o menor, maximizado, y si lo pasás a un monitor más grande vuelve a su tamaño. En **VM**, a la izquierda las VMs y, para la elegida:
   - **Abrir:** el botón de arriba, o doble clic (o Enter) en la lista, la abre igual que desde el menú.
@@ -90,7 +91,7 @@ El SSH se abre en una pestaña de la kitty abierta con el socket de control remo
 | `wofi-virt --open vm` | Lo mismo que elegirla en el menú |
 | `wofi-virt --console vm` | La inicia si hace falta y la abre en virt-manager |
 | `wofi-virt --ssh vm` | SSH a la VM, iniciándola si hace falta |
-| `wofi-virt --do acción vm [arg]` | Una acción del panel: `ssh-cmd vm 'uptime'`, `ssh-custom vm 2`, `ssh-poweroff`, `ssh-reboot`, `shutdown`, `snapshot-create`, `copy-ip`… |
+| `wofi-virt --do acción vm [arg]` | Una acción del panel: `ssh-cmd vm 'uptime'`, `ssh-custom vm 2`, `ssh-batch vm 'apt update'`, `ssh-poweroff`, `ssh-reboot`, `shutdown`, `snapshot-create`, `copy-ip`… |
 | `wofi-virt --list` | Imprime la lista, sin wofi |
 
 ## Configuración

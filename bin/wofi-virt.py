@@ -12,12 +12,18 @@
                           una acción del panel (ver ACTIONS); p. ej. ssh-cmd vm 'uptime',
                           ssh-poweroff vm, ssh-reboot vm, ssh-custom vm 2 (el botón
                           propio número 2 de la config), snapshot-create vm
+  wofi-virt --do ssh-batch vm 'comando' [n]
+                          masivo (VMs Linux), en esta terminal: la prende si está apagada,
+                          espera el SSH, corre el comando (o el botón propio n) y, si la
+                          prendió, la apaga. En el menú: «Masivo por SSH», pregunta el
+                          comando y las VMs, y las corre una detrás de la otra en kitty
   wofi-virt --watch vm    espera a que la VM se apague y cierra su virt-manager y su SSH
                           (lo lanza solo al abrirlas, salvo CLOSE.<vm>=no)
   wofi-virt --list        imprime la lista, sin wofi
 
 Opciones en ~/.config/wofi-virt/config (ver config.example).
 """
+import fcntl
 import ipaddress
 import json
 import os
@@ -171,6 +177,7 @@ MARK = {"running": "●", "paused": "‖", "off": " "}
 LIBOSINFO = "{http://libosinfo.org/xmlns/libvirt/domain/1.0}"
 PANEL = "⚙  Panel de control"
 MANAGER = "▣  Abrir virt-manager"
+MASS = "⇶  Masivo por SSH (VMs Linux): prende, corre y apaga"
 
 
 # Logs en la raíz del repo (fuera de git: *.log en .gitignore): ssh.log (cada línea de
@@ -196,14 +203,15 @@ def write_log(path, text):
         return
     cutoff = time.strftime(STAMP, time.localtime(time.time() - days * 86400))
     try:
-        old = path.read_text().splitlines()
-    except OSError:
-        old = []
-    keep = [line for line in old if line[:19] >= cutoff]
-    keep.append(f"{time.strftime(STAMP)}  {' ⏎ '.join(text.splitlines())}")
-    try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        path.write_text("".join(f"{line}\n" for line in keep))
+        with open(path, "a+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)  # el masivo escribe desde varios procesos a la vez
+            f.seek(0)
+            keep = [line for line in f.read().splitlines() if line[:19] >= cutoff]
+            keep.append(f"{time.strftime(STAMP)}  {' ⏎ '.join(text.splitlines())}")
+            f.seek(0)
+            f.truncate()
+            f.write("".join(f"{line}\n" for line in keep))
     except OSError:
         pass  # sin log, pero que la acción siga
 
@@ -692,9 +700,10 @@ def vm_window(name, page="console", minimized=False):
     start_watch(name)
 
 
-def power_on(vm, show=False):
+def power_on(vm, show=False, window=True):
     """Deja la VM corriendo y su ventana abierta: maximizada al frente si show, si no
-    minimizada (siempre que la acabe de iniciar o reanudar). True si estaba apagada."""
+    minimizada (siempre que la acabe de iniciar o reanudar; sin window, sin ventana).
+    True si estaba apagada."""
     started = vm["state"] != "running"
     if vm["state"] == "off":
         virsh_ok("start", vm["name"], what=f"No pude iniciar {vm['name']}")
@@ -704,7 +713,7 @@ def power_on(vm, show=False):
         notify(f"Reanudada: {vm['name']}")
     booted = vm["state"] == "off"
     vm["state"] = "running"
-    if show or started:
+    if window and (show or started):
         vm_window(vm["name"], minimized=not show)
     return booted
 
@@ -829,9 +838,9 @@ def ssh_target(vm):
     return (f"{user}@{ip}" if user else ip), extra, ip
 
 
-def ssh_ready(vm):
+def ssh_ready(vm, window=True):
     """Deja la VM corriendo con sshd atendiendo. Devuelve (destino, opciones de ssh)."""
-    power_on(vm)
+    power_on(vm, window=window)
     dest, extra, ip = ssh_target(vm)
     # siempre, no solo si la arrancó recién este SSH: «virt-manager + SSH» la inicia antes,
     # o la iniciaste un momento antes desde el panel
@@ -899,6 +908,67 @@ def ssh_custom(vm, n="", *_):
         die(f"Los botones propios son para VMs Linux ({vm['name']} es {OS_NAME[vm['os']]})")
     command, close = custom_command(vm, n)
     ssh_command(vm, command, "comando", wrap=CLOSE_WRAP if close else CMD_WRAP)
+
+
+def ssh_batch(vm, command="", n="", *_):
+    """Masivo, para una VM y en esta terminal: la prende si está apagada (sin abrir su
+    ventana), espera el SSH, corre el comando (o el botón propio n, con su sudo) y, si la
+    prendió, la apaga (virsh shutdown). Sale con el código del comando."""
+    if vm["os"] != "linux":
+        die(f"El masivo es para VMs Linux ({vm['name']} es {OS_NAME[vm['os']]})")
+    need_ssh(vm)
+    if n:
+        command = custom_command(vm, n)[0]
+    if not command.strip():
+        die("El comando está vacío")
+    off = vm["state"] == "off"
+    if off:
+        print(f"Prendiendo {vm['name']} y esperando el SSH…", flush=True)
+    dest, opts = ssh_ready(vm, window=False)
+    cmd = ["ssh", *opts, "-o", "BatchMode=yes", "-t", dest, command]
+    who = f"[{vm['name']}] masivo"
+    write_log(SSH_LOG, f"{who}: {shlex.join(cmd)}")
+    rc = subprocess.run(cmd).returncode
+    write_log(SSH_LOG, f"{who} fin: código {rc}")
+    if off:  # la prendió el masivo: la apaga, salga bien o mal
+        print(f"Apagando {vm['name']}…", flush=True)
+        virsh_ok("shutdown", vm["name"], what=f"No pude apagar {vm['name']}")
+    sys.exit(rc)
+
+
+def mass(vms):
+    """Menú «Masivo»: qué comando (un botón propio o lo que escribas) y en qué VMs Linux
+    con SSH (todas o una). Corren una detrás de la otra en una sola pestaña de kitty: si
+    todas salen bien se cierra sola; si alguna falla, queda el resumen hasta una tecla."""
+    linux = [v for v in vms if v["os"] == "linux" and ssh_enabled(v)]
+    if not linux:
+        die("No hay VMs Linux con el SSH activado")
+    buttons = {f"{'🔒' if sudo else '▶'}  {cmd}": str(i + 1)
+               for i, (cmd, sudo, _) in enumerate(custom_buttons())}
+    command = wofi(list(buttons), "comando por SSH > ")
+    if not command:
+        return
+    every = f"⇶  Todas ({len(linux)}): " + ", ".join(v["name"] for v in linux)
+    by_label = {f"{MARK[v['state']]}  {v['name']}" +
+                ("  (apagada: la prende y la apaga)" if v["state"] == "off" else ""): v
+                for v in linux}
+    choice = wofi([every, *by_label], f"{command} en > ")
+    if not choice:
+        return
+    targets = linux if choice == every else [by_label[choice]] if choice in by_label else None
+    if not targets:
+        die(f"No hay una VM que coincida con: {choice}")
+    args = ["", buttons[command]] if command in buttons else [command]
+    log(f"menú: masivo {command!r} en " + ", ".join(v["name"] for v in targets))
+    me = shlex.join([sys.executable, str(Path(__file__).resolve()), "--do", "ssh-batch"])
+    script = ('fail=(); for vm in "$@"; do '
+              'printf "\\n\\e[1;36m━━ %s ━━\\e[0m\\n" "$vm"; '
+              f'{me} "$vm" {shlex.join(args)} || fail+=("$vm"); done; '
+              'if (( ${#fail[@]} )); then '
+              'printf "\\n\\e[31mFallaron: %s\\e[0m\\n" "${fail[*]}"; '
+              'read -rsn1 -p "Tecla para cerrar…"; fi')
+    in_kitty("masivo", "bash", "-c", script, "masivo", *(v["name"] for v in targets),
+             wrap='"$@"')
 
 
 def ssh_power(what):
@@ -1074,6 +1144,7 @@ ACTIONS = {
     "ssh-poweroff": ssh_power("poweroff"),
     "ssh-reboot": ssh_power("reboot"),
     "ssh-custom": ssh_custom,
+    "ssh-batch": ssh_batch,
     "copy-ip": lambda vm, *_: copy_ip(vm),
     "shutdown": simple("shutdown", "Apagándose", "apagar"),
     "reboot": simple("reboot", "Reiniciándose", "reiniciar"),
@@ -1118,9 +1189,11 @@ def main():
     if arg == "--panel":
         return panel(vms, args[1] if len(args) > 1 else None)
 
-    choice = pick(vms, "vm > ", (PANEL, MANAGER))
+    choice = pick(vms, "vm > ", (PANEL, MANAGER, MASS))
     if choice == PANEL:
         return panel(vms)
+    if choice == MASS:
+        return mass(vms)
     if choice == MANAGER:
         return manager()
     if choice:

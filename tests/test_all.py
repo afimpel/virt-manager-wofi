@@ -17,8 +17,10 @@ FAKES = ("kitty", "ssh", "notify-send", "virt-manager", "wl-copy", "gdbus")
 
 # virsh falso: el estado de las VMs está en $HOME/vms.json y cada llamada queda en el log
 FAKE_VIRSH = r'''#!/usr/bin/env python3
-import json, os, sys
+import fcntl, json, os, sys
 home = os.environ["HOME"]
+lock = open(f"{home}/vms.lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)  # el masivo lo llama desde varios procesos a la vez
 with open(f"{home}/calls.log", "a") as f:
     f.write("virsh " + " ".join(sys.argv[1:]) + "\n")
 vms = json.load(open(f"{home}/vms.json"))
@@ -573,6 +575,91 @@ class TestSshCommands(Base):
                 " env={'TERM': 'dumb', 'PATH': '/usr/bin:/bin'}, capture_output=True, text=True).stdout\n"
                 "assert out == 'hola\\n', repr(out)  # clear sin terminal no imprime nada\n")
         self.run_py(code)
+
+
+class TestMass(Base):
+    """Masivo por SSH (menú): VMs Linux; prende las apagadas, corre y apaga las que prendió."""
+    def setUp(self):
+        super().setUp()
+        data = json.loads(json.dumps(VMS))
+        data["ubuntu"] = {"state": "running", "osid": "http://ubuntu.com/ubuntu/24.04",
+                          "ip": "192.168.122.11"}
+        self.vms(data)
+        conf = self.home / ".config/wofi-virt/config"
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        conf.write_text("BUTTON.1=sudo|apt update\n")
+
+    def launch(self):
+        got = [c for c in self.calls("kitty") if "--tab-title masivo" in c]
+        self.assertEqual(len(got), 1, got)  # una sola pestaña, en serie
+        return got[0]
+
+    def test_menu_all_in_series(self):
+        self.answers(wv_mass(), "df -h /", "⇶  Todas (2): ubuntu, debian13")
+        self.app(WOFI_VIRT_SSH_USER="admin")
+        self.assertIn("🔒  apt update", self.shown(2))  # los botones propios, para elegir
+        menu = self.shown(3)
+        self.assertIn("debian13  (apagada: la prende y la apaga)", menu)
+        self.assertNotIn("win7ee", menu)  # solo Linux
+        launch = self.launch()
+        self.assertIn('for vm in "$@"', launch)
+        self.assertIn("--do ssh-batch \"$vm\" 'df -h /'", launch)
+        self.assertTrue(launch.endswith("masivo ubuntu debian13"), launch)
+        self.assertEqual(self.state("debian13")["state"], "off")  # el menú no prende nada
+
+    def test_menu_one_vm_custom_button(self):
+        self.answers(wv_mass(), "🔒  apt update", "●  ubuntu")
+        self.app()
+        launch = self.launch()
+        self.assertIn("--do ssh-batch \"$vm\" '' 1", launch)
+        self.assertTrue(launch.endswith("masivo ubuntu"), launch)
+
+    def test_batch_starts_runs_and_shuts_down(self):
+        self.app("--do", "ssh-batch", "debian13", "uptime", WOFI_VIRT_SSH_USER="admin")
+        self.assertTrue(self.calls("ssh")[-1].endswith("-t admin@192.168.122.10 uptime"))
+        self.assertIn("virsh -q -c qemu:///system shutdown debian13", self.log.read_text())
+        self.assertEqual(self.state("debian13")["state"], "off")
+        self.assertFalse(self.calls("virt-manager"))  # sin abrir ventanas
+        self.assertFalse(self.calls("kitty"))  # en esta terminal
+        ssh_log = (self.home / "logs/ssh.log").read_text()
+        self.assertIn("[debian13] masivo: ssh", ssh_log)
+        self.assertIn("[debian13] masivo fin: código 0", ssh_log)
+
+    def test_batch_running_stays_on_and_exit_code(self):
+        self.fake("ssh", '#!/bin/sh\nprintf "%s\\n" "ssh $*" >> "$HOME/calls.log"; exit 3\n')
+        self.app("--do", "ssh-batch", "ubuntu", "", "1", WOFI_VIRT_SSH_USER="admin", code=3)
+        self.assertTrue(self.calls("ssh")[-1].endswith("-t admin@192.168.122.11 sudo apt update"))
+        self.assertNotIn("shutdown", self.log.read_text())  # ya corría: queda prendida
+
+    def test_series_script_in_real_bash(self):
+        """El script de la pestaña, en bash: una VM detrás de la otra; si una falla, sigue
+        con las demás y al final queda el resumen."""
+        self.answers(wv_mass(), "uptime", "⇶  Todas (2): ubuntu, debian13")
+        self.app(WOFI_VIRT_SSH_USER="admin")
+        launch = self.launch()
+        script = launch.split(" bash bash -c ", 1)[1].rsplit(" masivo ubuntu debian13", 1)[0]
+        self.fake("ssh", '#!/bin/sh\nprintf "%s\\n" "ssh $*" >> "$HOME/calls.log"\n'
+                         'case "$*" in *122.11*) exit 4;; esac\n')
+        r = subprocess.run(["bash", "-c", script, "masivo", "ubuntu", "debian13"], input="x",
+                           env={**self.env, "WOFI_VIRT_SSH_USER": "admin"},
+                           capture_output=True, text=True)
+        self.assertEqual([c.split()[-2] for c in self.calls("ssh")],
+                         ["admin@192.168.122.11", "admin@192.168.122.10"])  # en orden
+        self.assertIn("Fallaron: ubuntu", r.stdout)
+        self.assertEqual(self.state("debian13")["state"], "off")  # la prendió y la apagó
+        self.assertIn("virsh -q -c qemu:///system start debian13", self.log.read_text())
+
+    def test_cancel_and_not_linux(self):
+        self.answers(wv_mass(), "")
+        self.app()
+        self.assertFalse(self.calls("kitty"))
+        self.ssh_on("win7ee")
+        self.app("--do", "ssh-batch", "win7ee", "uptime", code=1)
+        self.assertIn("para VMs Linux", self.calls("notify-send")[-1])
+
+
+def wv_mass():
+    return "⇶  Masivo por SSH (VMs Linux): prende, corre y apaga"
 
 
 class TestLogs(Base):

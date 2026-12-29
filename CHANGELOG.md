@@ -2,6 +2,11 @@
 
 Las versiones se llaman `wv-AAAAMM-vN.N.N` (año, mes y versión).
 
+## wv-202612-v4.0.0
+
+- **Masivo por SSH (VMs Linux):** nueva entrada en el menú de wofi, `⇶  Masivo por SSH`: pregunta el comando (un botón propio, con su sudo si no sos root, o lo que escribas) y las VMs (todas las Linux con SSH, o una). Corren una detrás de la otra en una sola pestaña de kitty: cada una se prende si está apagada (sin abrir virt-manager), espera el SSH, corre el comando y, si la prendió el masivo, se apaga antes de pasar a la siguiente. Si una falla sigue con las demás; si todas salen bien la pestaña se cierra sola, si no queda el resumen de las que fallaron. Para una VM en la terminal donde estás: `wofi-virt --do ssh-batch vm 'comando'` (o `'' <n>` para el botón n). Cada comando queda en `ssh.log` con su código.
+- **Logs con lock:** `ssh.log` y `wofi-virt.log` se escriben con un lock de archivo, así dos procesos a la vez (menú, panel, vigilantes) no se pisan las líneas.
+
 ## wv-202612-v3.0.0
 
 - **El botón SSH pasa al grupo SSH:** sale de Acciones y va en la pestaña General, que queda en dos columnas iguales: a la izquierda usuario, consola y espera; a la derecha un botón **SSH** grande. Solo aparece con la VM prendida.
