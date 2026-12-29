@@ -595,10 +595,11 @@ class TestMass(Base):
         return got[0]
 
     def test_menu_all_in_series(self):
-        self.answers(wv_mass(), "df -h /", "⇶  Todas (2): ubuntu, debian13")
+        self.answers(wv_mass(), "df -h /", "▶  No: tal cual", "⇶  Todas (2): ubuntu, debian13")
         self.app(WOFI_VIRT_SSH_USER="admin")
         self.assertIn("🔒  apt update", self.shown(2))  # los botones propios, para elegir
-        menu = self.shown(3)
+        self.assertIn("¿necesita root?", self.calls("wofi")[2])
+        menu = self.shown(4)
         self.assertIn("debian13  (apagada: la prende y la apaga)", menu)
         self.assertNotIn("win7ee", menu)  # solo Linux
         launch = self.launch()
@@ -612,6 +613,7 @@ class TestMass(Base):
         self.app()
         launch = self.launch()
         self.assertIn("--do ssh-batch \"$vm\" '' 1", launch)
+        self.assertEqual(len(self.calls("wofi")), 3)  # un botón propio: no pregunta root
         self.assertTrue(launch.endswith("masivo ubuntu"), launch)
 
     def test_batch_starts_runs_and_shuts_down(self):
@@ -634,7 +636,7 @@ class TestMass(Base):
     def test_series_script_in_real_bash(self):
         """El script de la pestaña, en bash: una VM detrás de la otra; si una falla, sigue
         con las demás y al final queda el resumen."""
-        self.answers(wv_mass(), "uptime", "⇶  Todas (2): ubuntu, debian13")
+        self.answers(wv_mass(), "uptime", "▶  No: tal cual", "⇶  Todas (2): ubuntu, debian13")
         self.app(WOFI_VIRT_SSH_USER="admin")
         launch = self.launch()
         script = launch.split(" bash bash -c ", 1)[1].rsplit(" masivo ubuntu debian13", 1)[0]
@@ -648,6 +650,46 @@ class TestMass(Base):
         self.assertIn("Fallaron: ubuntu", r.stdout)
         self.assertEqual(self.state("debian13")["state"], "off")  # la prendió y la apagó
         self.assertIn("virsh -q -c qemu:///system start debian13", self.log.read_text())
+
+    def test_needs_root_sudo_unless_root(self):
+        self.answers(wv_mass(), "systemctl restart nginx",
+                     "🔒  Sí: sudo delante en las que no entran como root", "●  ubuntu")
+        self.app()
+        self.assertIn("--do ssh-batch \"$vm\" 'systemctl restart nginx' '' sudo", self.launch())
+        args = ("--do", "ssh-batch", "ubuntu", "systemctl restart nginx", "", "sudo")
+        self.app(*args, WOFI_VIRT_SSH_USER="admin")
+        self.app(*args, WOFI_VIRT_SSH_USER="root")
+        self.app("--do", "ssh-batch", "ubuntu", "sudo ls", "", "sudo", WOFI_VIRT_SSH_USER="admin")
+        ssh = self.calls("ssh")
+        self.assertTrue(ssh[-3].endswith("admin@192.168.122.11 sudo systemctl restart nginx"))
+        self.assertTrue(ssh[-2].endswith("root@192.168.122.11 systemctl restart nginx"))
+        self.assertTrue(ssh[-1].endswith("admin@192.168.122.11 sudo ls"))  # sin sudo doble
+
+    def test_history_last_ten_with_root(self):
+        """Recuerda los últimos 10 comandos escritos, con si necesitan root: elegido del
+        historial no vuelve a preguntar."""
+        def run(*answers):
+            (self.home / "wofi.n").unlink(missing_ok=True)
+            self.answers(wv_mass(), *answers)
+            self.app()
+        for i in range(11):
+            run(f"echo {i}", "🔒  Sí: sudo delante en las que no entran como root" if i % 2
+                else "▶  No: tal cual", "●  ubuntu")
+        hist = (self.home / ".local/state/wofi-virt/masivo").read_text().splitlines()
+        self.assertEqual(len(hist), 10)
+        self.assertEqual(hist[:2], ["|echo 10", "sudo|echo 9"])
+        self.assertNotIn("|echo 0", hist)
+        run("🕘 🔒  echo 9", "●  ubuntu")
+        menu = self.shown(2)
+        self.assertLess(menu.index("🔒  apt update"), menu.index("🕘 ▶  echo 10"))
+        self.assertEqual(len(self.calls("wofi")), 11 * 4 + 3, "del historial: no pregunta root")
+        self.assertIn("--do ssh-batch \"$vm\" 'echo 9' '' sudo", self.launch_last())
+        hist = (self.home / ".local/state/wofi-virt/masivo").read_text().splitlines()
+        self.assertEqual(hist[:2], ["sudo|echo 9", "|echo 10"])  # primero, sin repetirse
+        self.assertEqual(len(hist), 10)
+
+    def launch_last(self):
+        return [c for c in self.calls("kitty") if "--tab-title masivo" in c][-1]
 
     def test_cancel_and_not_linux(self):
         self.answers(wv_mass(), "")

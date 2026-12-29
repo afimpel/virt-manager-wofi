@@ -12,10 +12,10 @@
                           una acción del panel (ver ACTIONS); p. ej. ssh-cmd vm 'uptime',
                           ssh-poweroff vm, ssh-reboot vm, ssh-custom vm 2 (el botón
                           propio número 2 de la config), snapshot-create vm
-  wofi-virt --do ssh-batch vm 'comando' [n]
+  wofi-virt --do ssh-batch vm 'comando' [n] [sudo]
                           masivo (VMs Linux), en esta terminal: la prende si está apagada,
                           espera el SSH, corre el comando (o el botón propio n) y, si la
-                          prendió, la apaga. En el menú: «Masivo por SSH», pregunta el
+                          prendió, la apaga (sudo: con sudo si no entra como root). En el menú: «Masivo por SSH», pregunta el
                           comando y las VMs, y las corre una detrás de la otra en kitty
   wofi-virt --watch vm    espera a que la VM se apague y cierra su virt-manager y su SSH
                           (lo lanza solo al abrirlas, salvo CLOSE.<vm>=no)
@@ -55,7 +55,7 @@ CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "wofi-vir
 DEFAULTS = {"URI": "qemu:///system", "ICONS": "img", "ICON_SIZE": "28",
             "KITTY_SOCKET": "unix:/tmp/mykitty", "OPEN_IN": "tab", "SSH_USER": "",
             "SSH_OPTS": "-o StrictHostKeyChecking=accept-new", "SSH_KEY": "",
-            "BOOT_WAIT": "90", "LOG_DAYS": "1"}
+            "BOOT_WAIT": "90", "LOG_DAYS": "1", "SCREEN": "big"}
 PER_VM = ("SSH", "OPEN", "IP", "CLOSE", "USE_SSH", "SHELL", "WAIT")  # líneas SSH.<vm>=…, OPEN.<vm>=…, etc. del config
 # BUTTON.<n>=[sudo][,close]|comando: los botones propios de la fila «Por SSH» (VMs Linux)
 LISTS = ("BUTTON",)
@@ -178,6 +178,8 @@ LIBOSINFO = "{http://libosinfo.org/xmlns/libvirt/domain/1.0}"
 PANEL = "⚙  Panel de control"
 MANAGER = "▣  Abrir virt-manager"
 MASS = "⇶  Masivo por SSH (VMs Linux): prende, corre y apaga"
+ROOT_YES = "🔒  Sí: sudo delante en las que no entran como root"
+ROOT_NO = "▶  No: tal cual"
 
 
 # Logs en la raíz del repo (fuera de git: *.log en .gitignore): ssh.log (cada línea de
@@ -476,12 +478,13 @@ def manager(*args):
 
 
 # Script de KWin para la ventana de la VM (consola y detalles de virt-manager): nunca
-# suelta, siempre maximizada, y además al frente (MODE "max") o minimizada ("min").
+# suelta, siempre maximizada en su pantalla (SCREEN), y además al frente (MODE "max") o
+# minimizada ("min").
 # Si ya estaba abierta: con "max" la trae maximizada; con "min", si está minimizada la deja
 # así y si no, solo la maximiza. Se descarga sola al terminar.
 WINDOW_JS = """
 // virt-manager titula la ventana con el título de la VM si tiene, si no con su nombre
-const NAMES = %s, PLUGIN = %s, MODE = %s;
+const NAMES = %s, PLUGIN = %s, MODE = %s, SCREEN = %s;
 function ownCaption(c) {
   return NAMES.some(function (n) { return String(c).indexOf(n + " ") === 0; });
 }
@@ -494,7 +497,20 @@ function isVmWindow(w) {
 function unload() {
   callDBus("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", PLUGIN);
 }
+// En qué pantalla (SCREEN del config): "big", la más grande (más píxeles; a igual tamaño,
+// la primera); "focus", donde la abra (la que tiene el foco); si no, la salida con ese
+// nombre (HDMI-A-1…), o la más grande si no está conectada
+function target() {
+  if (SCREEN === "focus") return null;
+  const named = workspace.screens.filter(function (s) { return s.name === SCREEN; });
+  if (named.length) return named[0];
+  return workspace.screens.reduce(function (a, s) {
+    return s.geometry.width * s.geometry.height > a.geometry.width * a.geometry.height ? s : a;
+  });
+}
 function place(w, isNew) {
+  const out = target();
+  if (out && w.output !== out) workspace.sendClientToScreen(w, out);
   w.setMaximize(true, true);
   if (MODE === "min") {
     if (isNew) w.minimized = true;
@@ -503,22 +519,19 @@ function place(w, isNew) {
     workspace.activeWindow = w;  // si ya estaba abierta, la trae al frente
   }
 }
-// Al frente: la ventana recién creada todavía no acepta el foco, y justo después de
-// mostrarla otra ventana se lo puede quitar (prevención de robo de foco, el menú que se
-// cierra). Durante ACTIVE_MS se le devuelve el foco cada vez que lo pierde.
-const ACTIVE_MS = 5000;
-function keepActive(w) {
-  const t0 = Date.now();
-  let stop = false;
-  function tick() {
-    if (stop) return;
-    if (Date.now() - t0 > ACTIVE_MS) { stop = true; return unload(); }
-    if (workspace.activeWindow !== w) workspace.activeWindow = w;
+// Al frente: la ventana recién creada todavía no acepta el foco; se activa una sola vez,
+// cuando ya se puede pintar. Nada de devolverle el foco en un bucle: esa pelea con KWin
+// dejaba la consola sin teclado (el visor SPICE nunca terminaba de tomarlo).
+function activateOnce(w) {
+  let fired = false;
+  function go() {
+    if (fired || !w.readyForPainting) return;
+    fired = true;
+    workspace.activeWindow = w;
+    unload();
   }
-  ["readyForPaintingChanged", "windowShown", "frameGeometryChanged", "activeChanged"]
-    .forEach(function (s) { if (w[s]) w[s].connect(tick); });
-  workspace.windowActivated.connect(tick);
-  tick();
+  w.readyForPaintingChanged.connect(go);
+  go();
 }
 let done = false;
 function grab(w) {
@@ -526,7 +539,7 @@ function grab(w) {
   done = true;
   workspace.windowAdded.disconnect(added);
   place(w, true);
-  if (MODE !== "min") return keepActive(w);
+  if (MODE !== "min") return activateOnce(w);
   const t0 = Date.now();
   w.minimizedChanged.connect(function () {
     if (Date.now() - t0 > GUARD_MS) return unload();  // la restauró el usuario: no se toca
@@ -591,9 +604,9 @@ def place_window(name, minimized=False):
     """En Wayland no se puede maximizar ni minimizar una ventana ajena desde afuera: se le
     pide a KWin. Fuera de KDE Plasma no hace nada y la ventana se abre como venga."""
     plugin = "wofi-virt-win-" + safe(name)
-    mode = "min" if minimized else "max"
+    mode ="min" if minimized else "max"
     kwin_script(plugin, WINDOW_JS % (json.dumps(captions(name)), json.dumps(plugin),
-                                     json.dumps(mode)))
+                                     json.dumps(mode), json.dumps(CONF["SCREEN"])))
 
 
 # Cierra las ventanas de la VM en virt-manager (consola y detalles), cuenta cuántas otras
@@ -910,10 +923,11 @@ def ssh_custom(vm, n="", *_):
     ssh_command(vm, command, "comando", wrap=CLOSE_WRAP if close else CMD_WRAP)
 
 
-def ssh_batch(vm, command="", n="", *_):
+def ssh_batch(vm, command="", n="", root="", *_):
     """Masivo, para una VM y en esta terminal: la prende si está apagada (sin abrir su
     ventana), espera el SSH, corre el comando (o el botón propio n, con su sudo) y, si la
-    prendió, la apaga (virsh shutdown). Sale con el código del comando."""
+    prendió, la apaga (virsh shutdown). Con root=sudo, el comando lleva sudo delante si el
+    usuario del SSH no es root. Sale con el código del comando."""
     if vm["os"] != "linux":
         die(f"El masivo es para VMs Linux ({vm['name']} es {OS_NAME[vm['os']]})")
     need_ssh(vm)
@@ -921,6 +935,8 @@ def ssh_batch(vm, command="", n="", *_):
         command = custom_command(vm, n)[0]
     if not command.strip():
         die("El comando está vacío")
+    if root == "sudo" and not command.startswith("sudo "):
+        command = with_sudo(vm, command)
     off = vm["state"] == "off"
     if off:
         print(f"Prendiendo {vm['name']} y esperando el SSH…", flush=True)
@@ -936,6 +952,38 @@ def ssh_batch(vm, command="", n="", *_):
     sys.exit(rc)
 
 
+# Los últimos comandos escritos en el masivo, con si necesitan root: «sudo|comando» o
+# «|comando», uno por línea, el más reciente primero.
+MASS_HISTORY = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / \
+    "wofi-virt/masivo"
+MASS_KEEP = 10
+
+
+def mass_history():
+    """[(comando, necesita root)] del historial del masivo."""
+    try:
+        lines = MASS_HISTORY.read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        flag, sep, command = line.partition("|")
+        if sep and command.strip():
+            out.append((command, flag == "sudo"))
+    return out[:MASS_KEEP]
+
+
+def remember_mass(command, root):
+    """Lo pone primero en el historial (sin repetirlo) y deja los últimos MASS_KEEP."""
+    items = [(command, root)] + [h for h in mass_history() if h[0] != command]
+    try:
+        MASS_HISTORY.parent.mkdir(parents=True, exist_ok=True)
+        MASS_HISTORY.write_text("".join(f"{'sudo' if r else ''}|{c}\n"
+                                        for c, r in items[:MASS_KEEP]))
+    except OSError:
+        pass  # sin historial, pero que el masivo siga
+
+
 def mass(vms):
     """Menú «Masivo»: qué comando (un botón propio o lo que escribas) y en qué VMs Linux
     con SSH (todas o una). Corren una detrás de la otra en una sola pestaña de kitty: si
@@ -945,9 +993,20 @@ def mass(vms):
         die("No hay VMs Linux con el SSH activado")
     buttons = {f"{'🔒' if sudo else '▶'}  {cmd}": str(i + 1)
                for i, (cmd, sudo, _) in enumerate(custom_buttons())}
-    command = wofi(list(buttons), "comando por SSH > ")
+    recent = {f"🕘 {'🔒' if r else '▶'}  {c}": (c, r) for c, r in mass_history()
+              if f"{'🔒' if r else '▶'}  {c}" not in buttons}
+    command = wofi([*buttons, *recent], "comando por SSH > ")
     if not command:
         return
+    root = ""
+    if command in recent:  # del historial: ya se sabe si necesita root
+        command, needs = recent[command]
+        root = "sudo" if needs else ""
+    elif command not in buttons:  # los botones propios ya dicen si llevan sudo
+        answer = wofi([ROOT_YES, ROOT_NO], "¿necesita root? > ")
+        if answer not in (ROOT_YES, ROOT_NO):
+            return
+        root = "sudo" if answer == ROOT_YES else ""
     every = f"⇶  Todas ({len(linux)}): " + ", ".join(v["name"] for v in linux)
     by_label = {f"{MARK[v['state']]}  {v['name']}" +
                 ("  (apagada: la prende y la apaga)" if v["state"] == "off" else ""): v
@@ -958,7 +1017,10 @@ def mass(vms):
     targets = linux if choice == every else [by_label[choice]] if choice in by_label else None
     if not targets:
         die(f"No hay una VM que coincida con: {choice}")
-    args = ["", buttons[command]] if command in buttons else [command]
+    args = ["", buttons[command]] if command in buttons else [command, "", root] if root \
+        else [command]
+    if command not in buttons:
+        remember_mass(command, bool(root))
     log(f"menú: masivo {command!r} en " + ", ".join(v["name"] for v in targets))
     me = shlex.join([sys.executable, str(Path(__file__).resolve()), "--do", "ssh-batch"])
     script = ('fail=(); for vm in "$@"; do '

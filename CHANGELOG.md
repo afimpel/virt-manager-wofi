@@ -2,6 +2,13 @@
 
 Las versiones se llaman `wv-AAAAMM-vN.N.N` (año, mes y versión).
 
+## wv-202612-v4.1.0
+
+- **Masivo: ¿necesita root?** Si el comando lo escribís (no es un botón propio), el masivo pregunta si necesita root; si es así, lleva `sudo` delante en las VMs que no entran como root (y no lo duplica si ya empieza con `sudo`). Por línea de comandos: `wofi-virt --do ssh-batch vm 'comando' '' sudo`.
+- **Masivo: los últimos 10 comandos.** Los comandos que escribís quedan en el menú del masivo, debajo de los botones propios, marcados con 🕘 y con lo que respondiste de root (🔒 con sudo, ▶ tal cual); elegido uno, no vuelve a preguntar. El más reciente va primero y no se repiten. Se guardan en `~/.local/state/wofi-virt/masivo`.
+- **Ventanas en la pantalla más grande.** La consola y los detalles de las VMs se abren maximizados en la pantalla más grande, aunque el foco esté en otra. Se cambia en Config → Ventanas (`SCREEN`): la más grande, la que tiene el foco o una pantalla en particular.
+- **Arreglo: la consola sin teclado.** Abierta desde el lanzador, la consola (se notaba en las VMs Windows) no recibía el teclado: el script de KWin le devolvía el foco en un bucle durante 5 s y el visor SPICE nunca lo terminaba de tomar. Ahora la activa una sola vez, cuando ya está lista.
+
 ## wv-202612-v4.0.0
 
 - **Masivo por SSH (VMs Linux):** nueva entrada en el menú de wofi, `⇶  Masivo por SSH`: pregunta el comando (un botón propio, con su sudo si no sos root, o lo que escribas) y las VMs (todas las Linux con SSH, o una). Corren una detrás de la otra en una sola pestaña de kitty: cada una se prende si está apagada (sin abrir virt-manager), espera el SSH, corre el comando y, si la prendió el masivo, se apaga antes de pasar a la siguiente. Si una falla sigue con las demás; si todas salen bien la pestaña se cierra sola, si no queda el resumen de las que fallaron. Para una VM en la terminal donde estás: `wofi-virt --do ssh-batch vm 'comando'` (o `'' <n>` para el botón n). Cada comando queda en `ssh.log` con su código.

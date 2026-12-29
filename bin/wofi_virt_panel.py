@@ -18,8 +18,8 @@ import threading
 
 import PySide6
 from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, QUrl, Signal, qVersion
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QPainter, QPen, QPixmap,
-                           QPolygonF)
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPainter,
+                           QPen, QPixmap, QPolygonF)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialogButtonBox,
                                QFileDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
@@ -652,11 +652,23 @@ def dim(text, wrap=True):
     return lbl
 
 
+def screens():
+    """Las opciones de SCREEN: la más grande, la del foco y cada pantalla conectada."""
+    return [("big", "La más grande"), ("focus", "La que tiene el foco"),
+            *[(s.name(), f"{s.name()} ({s.size().width()}×{s.size().height()})")
+              for s in QGuiApplication.screens() if s.name()]]
+
+
 # Opciones globales del config: (grupo, [(clave, etiqueta, tipo, extra, ayuda)])
+# (en «choice», extra puede ser una función que arma las opciones al abrir la página)
 FIELDS = [
     ("Conexión", [
         ("URI", "Conexión de libvirt:", "edit-combo", ["qemu:///system", "qemu:///session"],
          "qemu:///session para las VMs de tu usuario"),
+    ]),
+    ("Ventanas", [
+        ("SCREEN", "Consola y detalles en:", "choice", screens,
+         "La pantalla donde se abren maximizadas las ventanas de las VMs"),
     ]),
     ("Menú (wofi)", [
         ("ICONS", "Ícono de cada sistema:", "choice",
@@ -739,7 +751,7 @@ class ConfigPage(QWidget):
             w.currentTextChanged.connect(self.changed)
         elif kind == "choice":
             w = QComboBox()
-            for value, text in extra:
+            for value, text in (extra() if callable(extra) else extra):
                 w.addItem(text, value)
             w.currentIndexChanged.connect(self.changed)
         elif kind == "spin":
@@ -854,6 +866,8 @@ class ConfigPage(QWidget):
         if w.kind == "edit-combo":
             w.setCurrentText(value)
         elif w.kind == "choice":
+            if value and w.findData(value) < 0:  # una pantalla que ahora no está conectada
+                w.addItem(f"{value} (no conectada)", value)
             w.setCurrentIndex(max(0, w.findData(value)))
         elif w.kind == "spin":
             try:
